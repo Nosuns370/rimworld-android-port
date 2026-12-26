@@ -74,6 +74,7 @@ namespace PortModPrep
 				var sw = Stopwatch.StartNew();
 				int total = targetDirs.Count;
 				int prepped = 0, skipped = 0, failed = 0, incompatible = 0;
+                var failures = new List<string>();
 				long dllBytesSinceGc = 0;
 
 				for (int i = 0; i < total; i++)
@@ -108,9 +109,17 @@ namespace PortModPrep
 						else
 						{
 							WriteText(progressPath, $"{i}/{total}|正在预编译：{folderName}|{prepped}|{skipped}|{sw.ElapsedMilliseconds}");
-							long modDllBytes = MeasureModDllBytes(dir, 0);
+							long modDllBytes = VisitAssemblies(dir,0,false);
 							Action<string> logger = line => Console.WriteLine("[modprep] " + line);
-							prepareFn.Invoke(null, new object[] { dir, logger });
+							object report = prepareFn.Invoke(null, new object[] { dir, logger });
+                            var problems = report?.GetType().GetMethod("ProblemsThatMatter")?.Invoke(report, new object[] { new Version(1, 7) }) as List<string>;
+                            if (problems != null && problems.Count > 0)
+                            {
+                                File.Delete(Path.Combine(dir, stampName));
+                                throw new IOException(problems[0]);
+                            }
+                            if (!(bool)isPreparedFn.Invoke(null, new object[] { dir }))
+                                throw new IOException("预编译记录回读失败");
 							prepped++;
 							dllBytesSinceGc += modDllBytes;
 							if (prepped % gcEveryMods == 0 || dllBytesSinceGc >= gcEveryDllBytes)
@@ -123,6 +132,7 @@ namespace PortModPrep
 					catch (Exception ex)
 					{
 						failed++;
+                        if (failures.Count < 5) failures.Add(folderName);
 						Exception inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
 						Console.Error.WriteLine("[modprep] failed on " + folderName + ": " + inner.GetType().Name + ": " + inner.Message);
 						if (inner is OutOfMemoryException)
@@ -140,12 +150,14 @@ namespace PortModPrep
 				ReleaseAndTrim(releaseFn, aggressive: false);
 
 				var sb = new StringBuilder();
-				sb.Append("ok\n离线预编译完成：新预编译 ").Append(prepped)
+				sb.Append(failed > 0 || incompatible > 0 ? "partial\n" : "ok\n")
+                    .Append(mode == "all" ? "全部模组" : "已启用模组")
+                    .Append(" · 新处理 ").Append(prepped)
 					.Append(" 个，已命中 v16 缓存 ").Append(skipped).Append(" 个");
 				if (incompatible > 0) sb.Append("，已跳过 1.6 Mono 专用不兼容模组（如 Prepatcher）").Append(incompatible).Append(" 个");
 				if (failed > 0) sb.Append("，跳过异常 ").Append(failed).Append(" 个");
 				sb.Append("，耗时 ").Append(sw.Elapsed.TotalSeconds.ToString("F1")).Append(" 秒。");
-				if (failed == 0 && incompatible == 0) sb.Append("下次进游戏将直接跳过模组预处理。");
+				if (failures.Count > 0) sb.Append("未完成：").Append(string.Join("、", failures));
 				WriteText(resultPath, sb.ToString());
 				return 0;
 			}
@@ -166,23 +178,21 @@ namespace PortModPrep
 			if (string.Equals(mode, "active", StringComparison.OrdinalIgnoreCase))
 			{
 				string cfg = Path.Combine(ext, "home", "unity3d", "Ludeon Studios", "RimWorld by Ludeon Studios", "Config", "ModsConfig.xml");
-				if (File.Exists(cfg))
-				{
-					activeIds = ReadActiveIds(cfg);
-				}
+				activeIds = ReadActiveIds(cfg);
+                if (activeIds.Count == 0) throw new IOException("未读到已启用列表，请保存排序或选择全部预编译。");
 			}
 
 			foreach (string dir in Directory.GetDirectories(modsDir))
 			{
 				string name = Path.GetFileName(dir);
 				if (string.IsNullOrEmpty(name) || name.StartsWith(".")) continue;
-				if (!HasAnyDll(dir, 0)) continue;
+
 				if (activeIds != null && activeIds.Count > 0)
 				{
 					string pid = NormalizePkgId(ReadPackageId(dir));
 					if (string.IsNullOrEmpty(pid) || !activeIds.Contains(pid)) continue;
 				}
-				result.Add(dir);
+				if (VisitAssemblies(dir,0,true)>0) result.Add(dir);
 			}
 			result.Sort(StringComparer.OrdinalIgnoreCase);
 			return result;
@@ -218,8 +228,13 @@ namespace PortModPrep
 
 		private static string ReadPackageId(string modDir)
 		{
-			string about = Path.Combine(modDir, "About", "About.xml");
-			if (!File.Exists(about)) return null;
+			string about = null;
+            foreach (string rel in new[] { "About/About.xml", "about/about.xml", "About/about.xml", "about/About.xml" })
+            {
+                string candidate = Path.Combine(modDir, rel);
+                if (File.Exists(candidate)) { about = candidate; break; }
+            }
+            if (about == null) return null;
 			try
 			{
 				var doc = XDocument.Load(about);
@@ -235,24 +250,30 @@ namespace PortModPrep
 			return null;
 		}
 
-		private static bool HasAnyDll(string dir, int depth)
-		{
-			if (depth > 3) return false;
-			try
-			{
-				foreach (string f in Directory.EnumerateFiles(dir, "*.dll")) return true;
-				foreach (string sub in Directory.EnumerateDirectories(dir))
-				{
-					string nm = Path.GetFileName(sub).ToLowerInvariant();
-					if (nm == "assemblies" || nm == "1.7" || nm == "1.6" || nm == "1.5" || nm == "common" || nm == "v1.7")
-					{
-						if (HasAnyDll(sub, depth + 1)) return true;
-					}
-				}
-			}
-			catch { }
-			return false;
-		}
+        // Match the launcher's candidate folders, including third-party version layouts.
+        private static bool IsModAssembly(string path) =>
+            path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".rimunity", StringComparison.OrdinalIgnoreCase);
+
+        private static long VisitAssemblies(string folder, int depth, bool first)
+        {
+            if (depth>6) return 0;
+            long bytes=0;
+            foreach (string file in Directory.EnumerateFiles(folder)) {
+                if (!IsModAssembly(file)) continue;
+                if (first) return 1;
+                bytes+=new FileInfo(file).Length;
+            }
+            foreach (string sub in Directory.EnumerateDirectories(folder)) {
+                string n=Path.GetFileName(sub).ToLowerInvariant();
+                if (n.StartsWith(".") || n=="textures" || n=="languages" || n=="sounds" ||
+                    n=="defs" || n=="patches" || n=="source" || n=="about" ||
+                    (n=="rimunityruntime" && File.Exists(Path.Combine(sub,"runtime.json")))) continue;
+                bytes+=VisitAssemblies(sub,depth+1,first);
+                if(first && bytes>0) return 1;
+            }
+            return bytes;
+        }
 
 		private static void ReleaseAndTrim(MethodInfo releaseFn, bool aggressive)
 		{
@@ -276,32 +297,15 @@ namespace PortModPrep
 			catch { }
 		}
 
-		private static long MeasureModDllBytes(string dir, int depth)
-		{
-			if (depth > 3) return 0;
-			long sum = 0;
-			try
-			{
-				foreach (string f in Directory.EnumerateFiles(dir, "*.dll"))
-				{
-					try { sum += new FileInfo(f).Length; } catch { }
-				}
-				foreach (string sub in Directory.EnumerateDirectories(dir))
-				{
-					string nm = Path.GetFileName(sub).ToLowerInvariant();
-					if (nm == "assemblies" || nm == "1.7" || nm == "1.6" || nm == "1.5" || nm == "common" || nm == "v1.7")
-					{
-						sum += MeasureModDllBytes(sub, depth + 1);
-					}
-				}
-			}
-			catch { }
-			return sum;
-		}
-
 		private static void WriteText(string path, string text)
 		{
-			try { File.WriteAllText(path, text, new UTF8Encoding(false)); } catch { }
+			try
+            {
+                string tmp = path + ".writing";
+                File.WriteAllText(tmp, text, new UTF8Encoding(false));
+                File.Move(tmp, path, true);
+            }
+            catch (Exception e) { Console.Error.WriteLine("[modprep] " + e.Message); }
 		}
 	}
 }

@@ -66,9 +66,40 @@ namespace PortHooks
 		private readonly TField defaultValue;
 		private readonly bool hasDefault;
 		private readonly ConditionalWeakTable<object, InjectedFieldBox<TField>>.CreateValueCallback createBox;
+		private readonly Func<TTarget, TField> componentFallback;
+
+		// RJW 6.2 ships a real GetComp<CompRJW>() implementation behind its
+		// Prepatcher annotations. v16 replaces that body even on existing installs.
+		// Bind the game's original lookup once, without linking PortHooks to game DLLs.
+		private static Func<TTarget, TField> BindComponentFallback()
+		{
+			if (typeof(TTarget).FullName != "Verse.Pawn" || typeof(TField).FullName != "rjw.CompRJW"
+				|| typeof(TField).Assembly.GetName().Name != "RJW")
+				return null;
+			try
+			{
+				foreach (MethodInfo m in typeof(TTarget).GetMethods(BindingFlags.Instance | BindingFlags.Public))
+				{
+					if (m.Name != "GetComp" || m.DeclaringType?.FullName != "Verse.ThingWithComps"
+						|| !m.IsGenericMethodDefinition || m.GetGenericArguments().Length != 1
+						|| m.GetParameters().Length != 0) continue;
+					var lookup = m.MakeGenericMethod(typeof(TField)).CreateDelegate<Func<TTarget, TField>>();
+					Console.WriteLine("[port17] RJW component fallback ready");
+					return lookup;
+				}
+			}
+			catch (Exception e)
+			{
+				Console.WriteLine("[port17] RJW component fallback unavailable: " + e.Message);
+				return null;
+			}
+			Console.WriteLine("[port17] RJW component fallback unavailable: GetComp not found");
+			return null;
+		}
 
 		public InjectedFieldSlot()
 		{
+			componentFallback = BindComponentFallback();
 		}
 
 		public InjectedFieldSlot(TField defaultValue)
@@ -115,8 +146,12 @@ namespace PortHooks
 			}
 			if (table.TryGetValue(target, out InjectedFieldBox<TField> box))
 			{
-				return box.Value;
+				if (componentFallback == null || box.Value != null)
+					return box.Value;
 			}
+			// Never cache a miss or attach a synthetic component during pawn creation.
+			if (componentFallback != null)
+				return componentFallback(target);
 			if (createBox != null)
 			{
 				return hasDefault ? defaultValue : table.GetValue(target, createBox).Value;

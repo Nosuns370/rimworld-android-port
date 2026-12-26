@@ -84,6 +84,7 @@ namespace PortMobile
 
 		// The finger on each element (-1: none), the knob's offset from the centre (pixels), and what a tap needs to know.
 		private static readonly int[] owner = { -1, -1, -1, -1 };
+        internal static bool InUse => owner[0]>=0 || owner[1]>=0 || owner[2]>=0 || owner[3]>=0;
 		private static readonly Vector2[] knob = new Vector2[Count];
 		private static readonly Vector2[] lastPos = new Vector2[Count];
 		private static readonly double[] downAt = new double[Count];

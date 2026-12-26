@@ -106,6 +106,10 @@ namespace PortMobile
 				dir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "logs"));
 				Directory.CreateDirectory(dir);
 				harmony.Patch(AccessTools.Method(typeof(Root), nameof(Root.Update)), postfix: new HarmonyMethod(typeof(Recorder), nameof(AfterUpdate)));
+				Patch(harmony, AccessTools.Method(typeof(GameDataSaveLoader), nameof(GameDataSaveLoader.SaveGame), new[] { typeof(string) }), nameof(BeforeSave), nameof(AfterSave));
+				Patch(harmony, AccessTools.Method(typeof(GameDataSaveLoader), nameof(GameDataSaveLoader.LoadGame), new[] { typeof(string) }), nameof(BeforeLoad), null);
+				Patch(harmony, AccessTools.Method(typeof(Game), nameof(Game.InitNewGame)), nameof(BeforeNewGame), null);
+				Patch(harmony, AccessTools.Method(typeof(Game), nameof(Game.FinalizeInit)), null, nameof(AfterGameReady));
 				seconds = Settings.Get("recordSeconds", 10);
 				if (seconds <= 0)
 				{
@@ -116,10 +120,6 @@ namespace PortMobile
 				file = new FileStream(Path.Combine(dir, "record.txt"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
 				on = true;
 				FindSensors();
-				Patch(harmony, AccessTools.Method(typeof(GameDataSaveLoader), nameof(GameDataSaveLoader.SaveGame), new[] { typeof(string) }), nameof(BeforeSave), nameof(AfterSave));
-				Patch(harmony, AccessTools.Method(typeof(GameDataSaveLoader), nameof(GameDataSaveLoader.LoadGame), new[] { typeof(string) }), nameof(BeforeLoad), null);
-				Patch(harmony, AccessTools.Method(typeof(Game), nameof(Game.InitNewGame)), nameof(BeforeNewGame), null);
-				Patch(harmony, AccessTools.Method(typeof(Game), nameof(Game.FinalizeInit)), null, nameof(AfterGameReady));
 				Patch(harmony, AccessTools.Method(typeof(MapGenerator), nameof(MapGenerator.GenerateMap)), nameof(BeforeMap), nameof(AfterMap));
 				Patch(harmony, AccessTools.Method(typeof(LetterStack), nameof(LetterStack.ReceiveLetter), new[] { typeof(Letter), typeof(string), typeof(int), typeof(bool) }), null, nameof(AfterLetter));
 				Patch(harmony, AccessTools.Method(typeof(WindowStack), nameof(WindowStack.Add)), null, nameof(AfterWindowAdd));
@@ -231,7 +231,8 @@ namespace PortMobile
 		{
 			try
 			{
-				if (markIn > 0 && --markIn == 0)
+				RunHistory.Update();
+                if (markIn > 0 && --markIn == 0)
 				{
 					TakeMark();
 				}
@@ -820,21 +821,25 @@ namespace PortMobile
 
 		public static void AfterSave(string fileName)
 		{
-			Event("saved", fileName + " in " + saveWatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s");
+			RunHistory.Saved(fileName);
+            Event("saved", fileName + " in " + saveWatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s");
 		}
 
 		public static void BeforeLoad(string saveFileName)
 		{
-			Event("load", saveFileName);
+			RunHistory.Loading(saveFileName);
+            Event("load", saveFileName);
 		}
 
 		public static void BeforeNewGame()
 		{
-			Event("new game", Find.Scenario != null ? Find.Scenario.name : "");
+			RunHistory.Loading(null);
+            Event("new game", Find.Scenario != null ? Find.Scenario.name : "");
 		}
 
 		public static void AfterGameReady()
 		{
+            RunHistory.Ready();
 			try
 			{
 				Event("game", "ready: " + Find.Maps.Count + " maps, " + PawnsFinder.AllMaps_FreeColonistsSpawned.Count + " colonists on maps, " + (Find.World != null ? Find.World.worldObjects.AllWorldObjects.Count + " world objects" : "no world"));
@@ -1068,7 +1073,8 @@ namespace PortMobile
 			var text = new StringBuilder();
 			text.AppendLine("记录问题 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + ", " + clock.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture) + " s into the run; " + shot);
 			text.AppendLine();
-			Section(text, "Now", () => on ? Snap(clock.Elapsed.TotalSeconds) : Where());
+			Section(text, "Recent simulation", RunHistory.Summary);
+            Section(text, "Now", () => on ? Snap(clock.Elapsed.TotalSeconds) : Where());
 			Section(text, "Camera", () => Current.ProgramState == ProgramState.Playing && Find.CameraDriver != null ? "cell " + Find.CameraDriver.MapPosition + ", zoom " + Find.CameraDriver.RootSize.ToString("F1", CultureInfo.InvariantCulture) + (WorldRendererUtility.WorldSelected ? ", the world is shown" : "") : "");
 			Section(text, "Selected", () => Find.Selector == null ? "" : string.Join("\n", Find.Selector.SelectedObjectsListForReading.Take(20).Select(o => o is Thing t ? t.LabelCap + " (" + t.def.defName + ") at " + t.Position : o.ToString())));
 			Section(text, "How the selected things are drawn", () => Find.Selector == null || Current.ProgramState != ProgramState.Playing ? "" : MarkThings.Describe(marks, name));

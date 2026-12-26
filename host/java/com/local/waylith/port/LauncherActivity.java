@@ -605,8 +605,14 @@ public final class LauncherActivity extends Activity
     protected void onCreate(Bundle savedInstanceState)
     {
         super.onCreate(savedInstanceState);
+        LauncherTaskManager.initStorage(this);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
 
+        if (!LauncherBackend.recoverVersionSwitch(this) && !LauncherTaskManager.hasExclusiveGameCoreTask()) {
+            android.widget.Toast.makeText(this,"上次切换未完成，已保护原文件。退出其他任务后重试",android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         Intent launchIntent = getIntent();
         boolean explicitLauncher = launchIntent != null && (
             launchIntent.getIntExtra(EXTRA_OPEN_TAB, -1) >= 0
@@ -2985,9 +2991,11 @@ public final class LauncherActivity extends Activity
         return sp > 0 ? v.substring(0, sp) : v;
     }
 
+    private String nextTicket;
     private void launchGame()
     {
-        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏核心正在导入或切换中，请稍候"); return; }
+        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏文件正在处理，请稍候"); return; }
+        if (!LauncherBackend.recoverVersionSwitch(this)) { toast("版本尚未恢复，暂时无法启动"); return; }
         if (!LauncherBackend.gameIsReady(this))
         {
             switchTab(TAB_VER);
@@ -3036,6 +3044,7 @@ public final class LauncherActivity extends Activity
 
         handedOffToGame = true;
         Intent intent = new Intent(this, MainActivity.class);
+        if (nextTicket!=null) {intent.putExtra("save_ticket",nextTicket); nextTicket=null;}
         intent.putExtra("splash_enabled", splashOn);
         intent.putExtra("splash_style", splashStyle);
         intent.putExtra("splash_text", splashPhrase);
@@ -3334,7 +3343,7 @@ public final class LauncherActivity extends Activity
         }
         catch (Throwable ignored)
         {
-            return "1.0";
+            return "1.0.1";
         }
     }
 
@@ -4120,7 +4129,7 @@ public final class LauncherActivity extends Activity
         {
             @Override public void onClick(View v) { startOfflineModPrepTask("active", false); }
         }));
-        String prepSub = lastModStatusSummary.isEmpty() ? "离线完成 ModPrep v16 编译，减少游戏启动耗时" : lastModStatusSummary;
+        String prepSub = lastModStatusSummary.isEmpty() ? "只处理已保存的启用列表，自动跳过已完成项" : lastModStatusSummary;
         leftCtrl.addView(LauncherUi.settingRow(this, pal, "离线模组预编译", prepSub, prepBtns));
         leftCtrl.addView(LauncherUi.insetDivider(this, pal));
 
@@ -6347,23 +6356,42 @@ public final class LauncherActivity extends Activity
 
     private boolean checkingSaveOrder;
     private void compareSaveOrder(LauncherBackend.SaveFileInfo save) {
-        if (checkingSaveOrder) { toast("正在核对存档"); return; }
-        checkingSaveOrder = true;
-        final File config = LauncherBackend.modsConfigFile(this);
-        statsWorker.execute(() -> {
-            String report;
+        if(checkingSaveOrder || LauncherTaskManager.hasExclusiveGameCoreTask()) {toast("请等待当前任务完成");return;}
+        checkingSaveOrder=true;
+        statsWorker.execute(()->{
             try {
-                List<String> active = LauncherBackend.readActiveModIds(config);
-                report = active.isEmpty() ? "无法读取当前已保存的模组排序" : SaveOrder.compare(save.file, active);
-            } catch (Exception e) {
-                report = "无法读取存档头，请检查文件是否完整。";
+                LaunchProfile.Plan plan=LaunchProfile.inspect(this,save==null?null:save.file,false);
+                uiHandler.post(()->{
+                    checkingSaveOrder=false;
+                    if(isFinishing() || isDestroyed() || !launcherResumed || activeTab!=TAB_VER) return;
+                    LauncherUi.showAppleScrollDialog(this,save==null?"上次进图的环境":save.name+" · 运行环境",
+                        plan.report,plan.action(),plan.action()==null?null:()->{
+                            if(modOrderDirty) {toast("请先保存正在编辑的模组列表");return;}
+                            if(LauncherBackend.isGameProcessRunning(this)) {toast("请先退出游戏");return;}
+                            if(plan.switchTo!=null) {startSwitchVersionTask(plan.switchTo);return;}
+                            if(plan.canRestore) {
+                                checkingSaveOrder=true;
+                                statsWorker.execute(()->{
+                                    try {
+                                        LaunchProfile.restore(this,plan);
+                                        uiHandler.post(()->{
+                                            checkingSaveOrder=false;
+                                            if(isFinishing()||isDestroyed()) return;
+                                            invalidateAndRefreshModsAfterImport(true);
+                                            toast("环境已恢复，原配置已备份");
+                                            if(save!=null && launcherResumed) compareSaveOrder(save);
+                                        });
+                                    } catch(Exception e) {uiHandler.post(()->{checkingSaveOrder=false;toast(e.getMessage());});}
+                                });
+                                return;
+                            }
+                            nextTicket=plan.ticket;
+                            try { launchGame(); } finally { nextTicket=null; }
+                        },"关闭");
+                });
+            } catch(Exception e) {
+                uiHandler.post(()->{checkingSaveOrder=false;toast("无法核对存档 · "+e.getMessage());});
             }
-            final String body = report;
-            uiHandler.post(() -> {
-                checkingSaveOrder = false;
-                if (!isFinishing() && !isDestroyed() && launcherResumed && activeTab == TAB_VER)
-                    LauncherUi.showAppleScrollDialog(this, save.name + " · 模组对比", body, null, null, "关闭");
-            });
         });
     }
 
@@ -6387,6 +6415,10 @@ public final class LauncherActivity extends Activity
         View verHdr = cardHeader("01 // VERSIONS", "游戏版本（" + versions.size() + "）", verBtns);
         guideTargetVerHeader = verHdr;
         verCol.addView(verHdr);
+        if (LaunchProfile.checkpoint(this).isFile()) {
+            verCol.addView(LauncherUi.settingRow(this,pal,"上次进图的环境","检查本体与模组文件 · 恢复前自动备份",
+                LauncherUi.neutralButton(this,pal,"检查",v->compareSaveOrder(null))));
+        }
         verCol.addView(LauncherUi.fullDivider(this, pal));
 
         if (versions.isEmpty())
@@ -6477,7 +6509,7 @@ public final class LauncherActivity extends Activity
                 }));
                 View saveRow = LauncherUi.settingRow(this, pal, sf.name,
                     LauncherBackend.formatBytes(sf.sizeBytes) + " · " + sdf.format(new Date(sf.lastModified))
-                    + " · 对比模组 ›", acts);
+                    + " · 核对并读档 ›", acts);
                 saveRow.setOnClickListener(v -> compareSaveOrder(sf));
                 saveCol.addView(saveRow);
             }
@@ -6490,7 +6522,7 @@ public final class LauncherActivity extends Activity
 
     private void promptImportGameMode(final boolean asNewVersion)
     {
-        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏核心正在导入或切换中，请稍候"); return; }
+        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏文件正在处理，请稍候"); return; }
         pendingImportAsNewVersion = asNewVersion && stats.gameReady;
         String title = pendingImportAsNewVersion ? "导入新游戏版本" : "导入 / 覆盖游戏本体";
         String msg = pendingImportAsNewVersion
@@ -6515,7 +6547,7 @@ public final class LauncherActivity extends Activity
 
     private void startInLauncherGameImportTask(final Uri uri, final boolean isFolder, final boolean asNewVersion)
     {
-        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏核心正在导入或切换中"); return; }
+        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏文件正在处理"); return; }
         final Context appCtx = getApplicationContext();
         final String taskTitle = asNewVersion ? "导入新游戏版本" : "导入游戏本体";
         final boolean[] minimized = { false };
@@ -6548,9 +6580,9 @@ public final class LauncherActivity extends Activity
                 @Override public void run(final LauncherTaskManager.TaskItem item)
                 {
                     String stashedOldId = null;
-                    try
+                    try (GameFiles guard = new GameFiles(appCtx))
                     {
-                        LauncherBackend.stopGameProcess(appCtx);
+                        if (LauncherBackend.isGameProcessRunning(appCtx)) throw new java.io.IOException("请先保存并退出游戏");
                         item.update(2, "检查运行环境…");
                         if (!minimized[0])
                         {
@@ -6577,7 +6609,9 @@ public final class LauncherActivity extends Activity
                             {
                                 runOnUiThread(new Runnable() { @Override public void run() { if (sheetRef[0].dialog.isShowing()) sheetRef[0].update(58, "归档当前游戏版本…"); } });
                             }
+                            boolean needsStash=LauncherBackend.gameIsReady(appCtx);
                             stashedOldId = LauncherBackend.stashActiveVersionForNewImport(appCtx);
+                            if (needsStash && stashedOldId==null) throw new java.io.IOException("原版本未成功归档，已中止导入");
                         }
 
                         File ext = LauncherBackend.extDir(appCtx);
@@ -6590,6 +6624,7 @@ public final class LauncherActivity extends Activity
                         }
 
                         final LauncherBackend.GameVersionInfo nv = LauncherBackend.finalizeImportedVersion(appCtx, asNewVersion, stashedOldId);
+                        stashedOldId=null;
                         final LauncherBackend.DashboardStats freshStats = LauncherBackend.collectStats(appCtx);
                         final String doneMsg = (nv != null ? nv.name : "新版游戏") + " 已就绪。" + (detail.isEmpty() ? "" : ("\n" + detail));
                         final Runnable precompileAct = new Runnable()
@@ -6839,7 +6874,7 @@ public final class LauncherActivity extends Activity
 
     private void startSwitchVersionTask(final LauncherBackend.GameVersionInfo target)
     {
-        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏核心正在导入或切换中"); return; }
+        if (LauncherTaskManager.hasExclusiveGameCoreTask()) { toast("游戏文件正在处理"); return; }
         final Context appCtx = getApplicationContext();
         final boolean[] minimized = { false };
         final LauncherUi.ProgressSheet sheet = new LauncherUi.ProgressSheet(
@@ -8999,9 +9034,26 @@ public final class LauncherActivity extends Activity
         TextView prepSub = LauncherUi.text(this, statusStr, 12.5f, pal.secondary, false);
         prepSub.setPadding(0, 0, 0, LauncherUi.dp(this, 12));
         prepCard.addView(prepSub);
+        String bundled=LauncherBackend.bundledTPS(this), installed=LauncherBackend.installedTPS(this);
+        String loaded=LauncherBackend.readUtf8(new File(LauncherBackend.extDir(this),"launcher/tps-loaded.txt")).trim();
+        String action=bundled.equals(installed)?"重装":"安装";
+        prepCard.addView(LauncherUi.settingRow(this,pal,"TPS+ · 内置 "+bundled,
+            "默认目录 "+installed+" · 上次加载 "+(loaded.isEmpty()?"暂无记录":loaded),
+            LauncherUi.neutralButton(this,pal,action,v->LauncherUi.showAppleDialog(this,"独立模组 TPS+ "+bundled,
+                "只替换默认目录中的 TPS+，旧文件会备份。是否启用由你决定。请勿与 RimTurbo 或 MP+ 同开。",
+                null,action,false,()->{
+                    if (LauncherTaskManager.hasExclusiveGameCoreTask()) {toast("请等待当前任务完成");return;}
+                    statsWorker.execute(()->{
+                        try {
+                            LauncherBackend.updateTPS(this);
+                            uiHandler.post(()->{ toast("TPS+ 已安装，重新启动游戏后加载");invalidateAndRefreshModsAfterImport(false); });
+                        } catch (Exception e) {uiHandler.post(()->toast(e.getMessage()));}
+                    });
+                },"取消",null))));
+        prepCard.addView(LauncherUi.vGap(this,8));
 
         LinearLayout pRow1 = LauncherUi.row(this);
-        pRow1.addView(LauncherUi.goldButton(this, pal, "离线预编译", new View.OnClickListener()
+        pRow1.addView(LauncherUi.goldButton(this, pal, "编译已启用", new View.OnClickListener()
         {
             @Override public void onClick(View v) { startOfflineModPrepTask("active", false); }
         }));
@@ -9029,7 +9081,7 @@ public final class LauncherActivity extends Activity
             @Override public void onClick(View v) { switchTab(TAB_WORKSHOP); }
         }));
         pRow2.addView(LauncherUi.hGap(this, 8));
-        pRow2.addView(LauncherUi.neutralButton(this, pal, "全量重建", new View.OnClickListener()
+        pRow2.addView(LauncherUi.neutralButton(this, pal, "重建已启用", new View.OnClickListener()
         {
             @Override public void onClick(View v)
             {
@@ -9482,7 +9534,7 @@ public final class LauncherActivity extends Activity
             }
             vh.nm.setText(m.name != null ? m.name : m.folderName);
             boolean sup17 = m.isOfficial || LauncherBackend.modSupports17(m);
-            boolean needPrep = !m.isOfficial && m.dllCount > 0 && !m.preppedV16;
+            boolean needPrep = m.active && !m.isOfficial && m.dllCount > 0 && !m.preppedV16;
             String subTxt = (!m.packageId.isEmpty() ? m.packageId : m.folderName)
                 + (m.isOfficial ? " · 官方 DLC" : "")
                 + (sup17 ? "" : " · 旧版")
@@ -10385,7 +10437,8 @@ public final class LauncherActivity extends Activity
                     String msg = res.importedMods > 0
                         ? ("成功导入 " + res.importedMods + " 个模组（" + LauncherBackend.formatBytes(res.extractedBytes) + "）")
                         : (item.isCancelled() ? "已中止导入模组" : "未在压缩包内找到有效模组");
-                    if (item.isCancelled()) item.cancelled(msg);
+                    if (!res.failure.isEmpty() && !item.isCancelled()) {msg=res.failure;item.fail(msg);}
+                    else if (item.isCancelled()) item.cancelled(msg);
                     else if (res.importedMods > 0) item.complete(msg, "立即离线预编译", new Runnable()
                     {
                         @Override public void run()
@@ -10430,7 +10483,8 @@ public final class LauncherActivity extends Activity
                     String msg = res.importedMods > 0
                         ? ("成功导入 " + res.importedMods + " 个模组（" + LauncherBackend.formatBytes(res.extractedBytes) + "）")
                         : (item.isCancelled() ? "已中止导入文件夹" : "文件夹中未找到有效模组");
-                    if (item.isCancelled()) item.cancelled(msg);
+                    if (!res.failure.isEmpty() && !item.isCancelled()) {msg=res.failure;item.fail(msg);}
+                    else if (item.isCancelled()) item.cancelled(msg);
                     else if (res.importedMods > 0) item.complete(msg, "立即离线预编译", new Runnable()
                     {
                         @Override public void run()
@@ -10525,18 +10579,48 @@ public final class LauncherActivity extends Activity
             }, "取消", null);
     }
 
+    private static void syncPrepResult(final Context appCtx, final String summary, final String notice)
+    {
+        LauncherBackend.invalidateModIndexCache(appCtx);
+        final java.util.Map<String, Boolean> states = LauncherBackend.readPrepStates(appCtx);
+        onBackgroundTaskResult(appCtx, TAB_MODS, new Runnable()
+        {
+            @Override public void run()
+            {
+                lastModStatusSummary = summary;
+                LauncherActivity act = liveActivity();
+                if (act == null || act.modInspectCache == null) return;
+                for (LauncherBackend.ModInspectItem m : act.modInspectCache)
+                {
+                    Boolean ready = states.get(m.absPath);
+                    if (!m.isOfficial && ready != null) m.preppedV16 = ready;
+                }
+                act.recomputeModDiag();
+            }
+        }, notice);
+    }
+
     private void startOfflineModPrepTask(final String mode, final boolean force)
     {
         final Context appCtx = getApplicationContext();
-        final String title = force ? "全量重建预编译" : "离线预编译模组";
+        if ("active".equals(mode) && modOrderDirty)
+        {
+            LauncherUi.showAppleDialog(this, "排序尚未保存", "要按新排序处理，请先保存。也可以直接处理全部本地模组，不会改变启用列表。",
+                null, "全部预编译", false, new Runnable() {
+                    @Override public void run() { startOfflineModPrepTask("all", false); }
+                }, "返回", null);
+            return;
+        }
+        final String title = force ? "重建已启用模组" : ("all".equals(mode) ? "全部预编译" : "预编译已启用模组");
         LauncherTaskManager.TaskItem it = LauncherTaskManager.startTask(
-            "modprep", title, "正在启动独立预编译引擎…", false, true, false, TAB_MODS,
+            "modprep", title, "正在启动独立预编译引擎…", false, true, true, TAB_MODS,
             new LauncherTaskManager.TaskBody()
             {
                 @Override public void run(final LauncherTaskManager.TaskItem item)
                 {
-                    try
+                    try (GameFiles guard = new GameFiles(appCtx))
                     {
+                        if (LauncherBackend.isGameProcessRunning(appCtx)) { item.fail("请先退出游戏再预编译"); return; }
                         if (!LauncherBackend.ensurePortModPrepReady(appCtx))
                         {
                             item.fail("缺少 setup/PortModPrep.dll 组件");
@@ -10548,6 +10632,7 @@ public final class LauncherActivity extends Activity
                         File progressFile = new File(setupDir, "modprep-progress.txt");
                         File resultFile = new File(setupDir, "modprep-result.txt");
                         final File cancelFile = new File(setupDir, "modprep-cancel");
+                        LauncherBackend.stopIsolatedProcessAndWait(appCtx, ":modprep", ModPrepService.class, 5000L);
                         progressFile.delete();
                         resultFile.delete();
                         cancelFile.delete();
@@ -10557,7 +10642,7 @@ public final class LauncherActivity extends Activity
                             @Override public void run() { LauncherBackend.writeUtf8(cancelFile, "1"); }
                         };
 
-                        LauncherBackend.stopIsolatedProcessAndWait(appCtx, ":modprep", ModPrepService.class, 5000L);
+
                         boolean startSafe = LauncherBackend.isMediaTekOrMaliDevice(appCtx);
                         boolean retriedSafe = startSafe;
                         if (startSafe)
@@ -10576,7 +10661,7 @@ public final class LauncherActivity extends Activity
                         int missingProcChecks = 0;
                         long startedMs = System.currentTimeMillis();
 
-                        for (int tick = 0; tick < 2500; tick++)
+                        for (;;)
                         {
                             Thread.sleep(300);
                             if (item.isCancelled() && !cancelWritten) { LauncherBackend.writeUtf8(cancelFile, "1"); cancelWritten = true; }
@@ -10627,20 +10712,15 @@ public final class LauncherActivity extends Activity
                                     continue;
                                 }
                                 item.appendDetail(body);
-                                if (item.isCancelled()) item.cancelled("预编译已中止：" + body);
-                                else if ("error".equals(head) || "retry_safe".equals(head))
-                                {
-                                    item.fail(body);
-                                    onBackgroundTaskResult(appCtx, TAB_MODS, null, "离线预编译失败：" + body);
-                                }
-                                else
-                                {
-                                    item.complete(body, null, null);
-                                    onBackgroundTaskResult(appCtx, TAB_MODS, new Runnable()
-                                    {
-                                        @Override public void run() { lastModStatusSummary = body; }
-                                    }, "离线预编译完成");
-                                }
+                                final boolean cancelled = item.isCancelled();
+                                final boolean success = "ok".equals(head) && !cancelled;
+                                final String notice = cancelled ? "预编译已中止" : success ? "预编译完成"
+                                    : "partial".equals(head) ? "部分模组未完成，详情见任务中心" : "预编译失败，详情见任务中心";
+                                item.update(99, "正在同步模组状态…");
+                                syncPrepResult(appCtx, body, notice);
+                                if (cancelled) item.cancelled(body);
+                                else if (!success) item.fail(body);
+                                else item.complete(body, null, null);
                                 break;
                             }
                             if (System.currentTimeMillis() - startedMs > 6000L)
@@ -10648,13 +10728,13 @@ public final class LauncherActivity extends Activity
                                 if (!isProcessRunningInApp(appCtx, ":modprep"))
                                 {
                                     missingProcChecks++;
-                                    if (missingProcChecks >= 3 && !resultFile.isFile())
+                                    if (missingProcChecks >= 3 && resultFile.length() == 0)
                                     {
                                         String err = LauncherBackend.readUtf8(new File(LauncherBackend.extDir(appCtx), "logs/modprep-stderr.txt")).trim();
                                         String finalErr = (err.isEmpty() ? "预编译进程被系统提前结束" : err)
                                             + "\n（已完成模组均已落盘保存缓存，直接再次点击预编译即可断点续编）";
                                         item.fail(finalErr);
-                                        onBackgroundTaskResult(appCtx, TAB_MODS, null, "预编译中断（可断点续编）");
+                                        syncPrepResult(appCtx, finalErr, "预编译中断（可断点续编）");
                                         break;
                                     }
                                 }
@@ -18393,7 +18473,7 @@ public final class LauncherActivity extends Activity
         {
             if (m.active) activeN++;
             else inactiveN++;
-            if ((m.dllCount > 0 && !m.preppedV16) || (m.active && !LauncherBackend.modSupports17(m))) issuesN++;
+            if (m.active && ((m.dllCount > 0 && !m.preppedV16) || !LauncherBackend.modSupports17(m))) issuesN++;
         }
 
         LinearLayout pad = new LinearLayout(this);
@@ -18458,7 +18538,7 @@ public final class LauncherActivity extends Activity
         {
             boolean sup17 = LauncherBackend.modSupports17(m);
             boolean needPrep = m.dllCount > 0 && !m.preppedV16;
-            boolean hasIssue = needPrep || (m.active && !sup17);
+            boolean hasIssue = m.active && (needPrep || !sup17);
             if ("active".equals(modFilterMode) && !m.active) continue;
             if ("inactive".equals(modFilterMode) && m.active) continue;
             if ("dll".equals(modFilterMode) && m.dllCount <= 0) continue;
@@ -18615,7 +18695,7 @@ public final class LauncherActivity extends Activity
         }
         if (m.dllCount > 0)
         {
-            tags.addView(LauncherUi.tag(this, m.preppedV16 ? "v16" : "待编",
+            tags.addView(LauncherUi.tag(this, m.preppedV16 ? "已处理" : (m.active ? "待编" : "未启用"),
                 m.preppedV16 ? pal.accentTint : pal.orangeTint,
                 m.preppedV16 ? pal.accent : pal.orange));
         }
@@ -18744,7 +18824,45 @@ public final class LauncherActivity extends Activity
                     copyToClipboard(id);
                     toast("已复制：" + id);
                 }
-            });
+            }, m.isOfficial || !LauncherBackend.modsDir(this).equals(modDir.getParentFile()) ? null :
+                ()->showModHistory(m,modDir));
+    }
+
+    private void showModHistory(LauncherBackend.ModInspectItem m,File dir) {
+        statsWorker.execute(()->{
+            try {
+                String historyContext=LaunchProfile.historyContext(this);
+                List<ModHistory.Item> items=ModHistory.list(LaunchProfile.previous(this),dir,m.packageId);
+                SimpleDateFormat date=new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",Locale.ROOT);
+                List<String> labels=new ArrayList<>();
+                for(ModHistory.Item item:items) labels.add(date.format(new Date(item.date))+
+                    (item.version.isEmpty()?"  ·  本地备份":"  ·  "+item.version));
+                uiHandler.post(()->{
+                    if(isFinishing() || isDestroyed() || !launcherResumed) return;
+                    if(items.isEmpty()) { toast("暂无匹配的更新备份"); return; }
+                    LauncherUi.showAppleChoiceListDialog(this,m.name+" · 历史版本","按本地备份时间排列",labels,-1,index->{
+                        if(index<0 || index>=items.size()) return;
+                        LauncherUi.showAppleDialog(this,"恢复这个版本？",m.name+"\n"+labels.get(index)+
+                            "\n当前版本会先备份。启用状态和排序不变。",null,"恢复",false,()->{
+                                if(modOrderDirty) {toast("请先保存正在编辑的模组列表");return;}
+                                if(LauncherTaskManager.hasExclusiveGameCoreTask() || LauncherBackend.isGameProcessRunning(this)) {
+                                    toast("请先退出游戏并等待文件任务结束");return;
+                                }
+                                statsWorker.execute(()->{
+                                    try {
+                                        LaunchProfile.rollback(this,dir,items.get(index),historyContext);
+                                        uiHandler.post(()->{
+                                            if(isDestroyed() || isFinishing()) return;
+                                            invalidateAndRefreshModsAfterImport(false);
+                                            toast("模组已恢复，原版本已备份");
+                                        });
+                                    } catch(Exception e) {uiHandler.post(()->toast("恢复失败 · "+e.getMessage()));}
+                                });
+                            },"取消",null);
+                    });
+                });
+            } catch(Exception e) {uiHandler.post(()->toast("无法读取备份 · "+e.getMessage()));}
+        });
     }
 
     private void showModZipActionsDialog(

@@ -944,7 +944,8 @@ namespace PortMobile
 
 		internal static bool Apply(int type, int id, Vector2 pos)
 		{
-			if (Sticks.Handle(type, id, pos)) return true;
+			if (type == Down || type == Up) FrameRate.InputEdge();
+            if (Sticks.Handle(type, id, pos)) return true;
 			Finger finger = null;
 			for (int i = 0; i < fingers.Count; i++)
 			{

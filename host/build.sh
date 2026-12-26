@@ -94,11 +94,11 @@ TPS="$OUT/apk/assets/bundled/RimeGuaTPS"
   for f in Assembly-CSharp UnityStubs 0Harmony Waylith Waylith.UnityCompat Brutal.Vulkan Brutal.Vulkan.Abstractions Brutal.Vulkan.Vma Brutal.Core.Numerics System.IO.Hashing; do
     echo "-r:\"$(cygpath -w "build/game/$f.dll")\""
   done
-  echo "mods/RimeGuaTPS/Source/MobileTPS.cs"
+  for src in mods/RimeGuaTPS/Source/*.cs; do echo "$src"; done
 } > build/tps.rsp
 dotnet "$CSC" @build/tps.rsp
 mkdir -p "$TPS/About" "$TPS/1.7/Assemblies"
-cp mods/RimeGuaTPS/About/About.xml "$TPS/About/"
+cp mods/RimeGuaTPS/About/Preview.png mods/RimeGuaTPS/About/About.xml "$TPS/About/"
 cp build/RimeGuaTPS.dll "$TPS/1.7/Assemblies/"
 mkdir -p "$OUT/apk/assets/licenses"
 cp host/licenses/* "$OUT/apk/assets/licenses/"

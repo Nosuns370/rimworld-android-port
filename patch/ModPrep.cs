@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Xml;
+using System.Xml.Linq;
 using System.Security.Cryptography;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
@@ -14,6 +16,95 @@ internal sealed class InMemoryResolver : DefaultAssemblyResolver
 	// assembly that is not there probed all the search directories again.
 	private readonly Dictionary<string, AssemblyDefinition> resolved = new Dictionary<string, AssemblyDefinition>();
 	private readonly HashSet<string> failed = new HashSet<string>();
+
+	// Search a single assembly folder at a time. Previously every processed folder
+	// stayed in Cecil's search list, and misses survived the next mod / game version.
+	private string root, localDir, indexedParent;
+	private List<string> dependencies;
+	private readonly Dictionary<string,string> packages = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+
+	internal void SelectFolder(string modRoot, string folder)
+	{
+		if (localDir == folder && root == modRoot) return;
+		Forget();
+		root = modRoot;
+		localDir = folder;
+		AddSearchDirectory(localDir);
+	}
+
+	private static XElement About(string mod)
+	{
+		try
+		{
+			string file = Path.Combine(mod, "About", "About.xml");
+			if (!File.Exists(file)) file = Path.Combine(mod, "about", "about.xml");
+			if (!File.Exists(file)) return null;
+			using var stream = File.OpenRead(file);
+			using var reader = XmlReader.Create(stream, new XmlReaderSettings {
+				DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 2097152
+			});
+			return XElement.Load(reader);
+		}
+		catch (Exception) { return null; }
+	}
+
+	// Only on a Cecil miss, look for an explicitly required sibling mod. A
+	// dependency may already be stamped, or appear later in Workshop ID order.
+	// Read metadata only. Never load mod code or add a mod to the active list.
+	private AssemblyDefinition Dependency(AssemblyNameReference name)
+	{
+		if (root == null || string.IsNullOrEmpty(name.Name) || name.Name.StartsWith("System.", StringComparison.Ordinal)
+			|| name.Name.IndexOfAny(new[] {'/', '\\', ':', '\0'}) >= 0) return null;
+		try
+		{
+			if (dependencies == null)
+			{
+				dependencies = new List<string>();
+				var requires = About(root)?.Element("modDependencies");
+				if (requires != null)
+					foreach (var id in requires.Elements("li").Elements("packageId"))
+					{
+						string key = id.Value.Trim();
+						if (key.Length > 0 && !key.Equals("brrainz.harmony", StringComparison.OrdinalIgnoreCase)
+							&& !key.StartsWith("ludeon.rimworld", StringComparison.OrdinalIgnoreCase)) dependencies.Add(key);
+					}
+			}
+			if (dependencies.Count == 0) return null;
+			string parent = Directory.GetParent(Path.GetFullPath(root))?.FullName;
+			if (parent == null) return null;
+			if (indexedParent != parent)
+			{
+				packages.Clear();
+				foreach (string sibling in Directory.EnumerateDirectories(parent))
+				{
+					if (Path.GetFileName(sibling).StartsWith(".", StringComparison.Ordinal)) continue;
+					string key = About(sibling)?.Element("packageId")?.Value.Trim();
+					if (!string.IsNullOrEmpty(key)) packages[key] = packages.ContainsKey(key) ? null : sibling;
+				}
+				indexedParent = parent;
+			}
+			string relative = Path.GetRelativePath(root, localDir);
+			if (!Path.GetFileName(relative).Equals("Assemblies", StringComparison.OrdinalIgnoreCase)) return null;
+			string match = null;
+			foreach (string key in dependencies)
+			{
+				if (!packages.TryGetValue(key, out string dep) || dep == null) continue;
+				string path = Path.Combine(dep, relative, name.Name + ".dll");
+				if (!File.Exists(path)) path = Path.Combine(dep, "Assemblies", name.Name + ".dll");
+				if (!File.Exists(path)) continue;
+				if (match != null && match != path) return null;
+				match = path;
+			}
+			if (match == null) return null;
+			var assembly = AssemblyDefinition.ReadAssembly(match, new ReaderParameters {
+				AssemblyResolver = this, ReadingMode = ReadingMode.Deferred, InMemory = true
+			});
+			if (string.Equals(assembly.Name.FullName, name.FullName, StringComparison.OrdinalIgnoreCase)) return assembly;
+			assembly.Dispose();
+		}
+		catch (Exception) { /* Report the original Cecil failure below. */ }
+		return null;
+	}
 
 	public override AssemblyDefinition Resolve(AssemblyNameReference name)
 	{
@@ -33,6 +124,12 @@ internal sealed class InMemoryResolver : DefaultAssemblyResolver
 		}
 		catch (AssemblyResolutionException)
 		{
+			assembly = Dependency(name);
+			if (assembly != null)
+			{
+				resolved[name.FullName] = assembly;
+				return assembly;
+			}
 			failed.Add(name.FullName);
 			throw;
 		}
@@ -55,6 +152,10 @@ internal sealed class InMemoryResolver : DefaultAssemblyResolver
 			assembly.Dispose();
 		}
 		resolved.Clear();
+		failed.Clear();
+		if (localDir != null) RemoveSearchDirectory(localDir);
+		root = localDir = null;
+		dependencies = null;
 	}
 
 	protected override void Dispose(bool disposing)
@@ -205,7 +306,25 @@ internal static class ModPrep
 	public static bool IsAssemblyFile(string path)
 	{
 		// The extension is compared here: file name patterns are case-sensitive on the phone and not on the PC.
-		return path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".rimunity", StringComparison.OrdinalIgnoreCase);
+		if (!path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            && !path.EndsWith(".rimunity", StringComparison.OrdinalIgnoreCase)) return false;
+
+		// Embedded RimUnity validates its original runtime bundle against runtime.json.
+		// Leave the bundle intact and continue preparing the mod's separate assemblies.
+		// Use both the folder name and its manifest to avoid excluding unrelated DLLs.
+		string normalized = path.Replace('\\', '/');
+		const string runtimeSegment = "/RimUnityRuntime/";
+		int at = normalized.LastIndexOf(runtimeSegment, StringComparison.OrdinalIgnoreCase);
+		return at < 0 || !File.Exists(normalized.Substring(0, at + runtimeSegment.Length) + "runtime.json");
+	}
+
+	// Some exported Main Bar and Schedule installs carry a v16 stamp even
+	// though Cecil could not write the DLL. Recheck only these two once.
+	private static bool NeedsDependencyCheck(string path)
+	{
+		string name = Path.GetFileName(path.Replace('\\', '/'));
+		return name.Equals("UIRethemedMainBar.dll", StringComparison.OrdinalIgnoreCase) ||
+		       name.Equals("UIRethemedSchedule.dll", StringComparison.OrdinalIgnoreCase);
 	}
 
 	/// <summary>
@@ -219,6 +338,7 @@ internal static class ModPrep
 		var lines = new List<string> { "v" + RulesVersion };
 		foreach (string file in AssembliesBelow(root).OrderBy(f => f, StringComparer.Ordinal))
 		{
+			if (NeedsDependencyCheck(file)) lines[0] = "v" + RulesVersion + "+deps";
 			lines.Add(Path.GetRelativePath(root, file).Replace('\\', '/') + "\t" + new FileInfo(file).Length);
 		}
 		return string.Join("\n", lines);
@@ -245,6 +365,7 @@ internal static class ModPrep
 				long bytes = 0;
 				foreach (string file in AssembliesBelow(root))
 				{
+					if (NeedsDependencyCheck(file)) return null;
 					count++;
 					bytes += new FileInfo(file).Length;
 				}
@@ -256,7 +377,8 @@ internal static class ModPrep
 				lines = File.ReadAllText(path).Split('\n');
 				first = lines[0].Trim();
 			}
-			if (first != "v" + RulesVersion)
+			bool checkedDependencies = first == "v" + RulesVersion + "+deps";
+			if (!checkedDependencies && first != "v" + RulesVersion)
 			{
 				return null;
 			}
@@ -266,7 +388,9 @@ internal static class ModPrep
 				int tab = lines[i].LastIndexOf('\t');
 				if (tab > 0)
 				{
-					listed[lines[i].Substring(0, tab)] = long.Parse(lines[i].Substring(tab + 1).Trim());
+					string entry = lines[i].Substring(0, tab);
+					if (!checkedDependencies && NeedsDependencyCheck(entry)) return null;
+					listed[entry] = long.Parse(lines[i].Substring(tab + 1).Trim());
 				}
 			}
 			return listed;
@@ -286,11 +410,12 @@ internal static class ModPrep
 	{
 		try
 		{
-			var perFolder = new Dictionary<string, int>(StringComparer.Ordinal);
+			DateTime written = File.GetLastWriteTimeUtc(Path.Combine(root, StampName));
+            var perFolder = new Dictionary<string, int>(StringComparer.Ordinal);
 			foreach (KeyValuePair<string, long> entry in listed)
 			{
 				var info = new FileInfo(Path.Combine(root, entry.Key));
-				if (!info.Exists || info.Length != entry.Value)
+				if (!info.Exists || info.Length != entry.Value || !IsAssemblyFile(info.FullName) || info.LastWriteTimeUtc > written.AddSeconds(2))
 				{
 					return false;
 				}
@@ -328,7 +453,9 @@ internal static class ModPrep
 
 	public static void WriteStamp(string root)
 	{
-		File.WriteAllText(Path.Combine(root, StampName), StampOf(root));
+		string path = Path.Combine(root, StampName);
+        File.WriteAllText(path + ".tmp", StampOf(root));
+        File.Move(path + ".tmp", path, true);
 	}
 
 	/// <summary>Prepares every assembly below the folder in place and stamps the folder.</summary>
@@ -374,7 +501,7 @@ internal static class ModPrep
 					output = data;
 					log(name + ": marked for one processor (AMD64 or x86 only); now loadable here");
 				}
-				resolver.AddSearchDirectory(Path.GetDirectoryName(file));
+				resolver.SelectFolder(root, Path.GetDirectoryName(file));
 				AssemblyDefinition assembly;
 				string pdbFile = null;
 				byte[] pdb = null;
@@ -396,8 +523,7 @@ internal static class ModPrep
 					// To a temporary file first: a failed write must not leave half an assembly.
 					string temp = file + ".patched";
 					File.WriteAllBytes(temp, output);
-					File.Copy(temp, file, true);
-					File.Delete(temp);
+					File.Move(temp, file, true);
 					result.Changed++;
 					if (pdb != null && pdbFile != null)
 					{
@@ -423,7 +549,8 @@ internal static class ModPrep
 			}
 		}
 		WriteOriginals(root, originals);
-		WriteStamp(root);
+        if (result.ProblemsThatMatter(new Version(1,7)).Count==0) WriteStamp(root);
+        else File.Delete(Path.Combine(root,StampName));
 		return result;
 	}
 

@@ -21,12 +21,71 @@ namespace PortWorkshop
 	{
 		private static readonly object installGate = new object();
 
-		public static bool Install(string stage, string modsRoot, Version gameVersion, out string problems)
+        internal static string Root(string mods) => Directory.GetParent(Path.GetFullPath(mods).TrimEnd(Path.DirectorySeparatorChar)).Parent.FullName;
+
+        // Other processes own this byte while loading the game, switching versions or running ModPrep.
+        internal static string Installation(string mods)
+        {
+            string root = Root(mods);
+            string registry = Path.Combine(root,"versions","registry.json");
+            string version = Path.Combine(root,"game","Version.txt");
+            string active="";
+            if(File.Exists(registry)) {
+                using var doc=JsonDocument.Parse(File.ReadAllBytes(registry));
+                if(doc.RootElement.TryGetProperty("activeId", out var id)) active=id.GetString();
+            }
+            return active+"|"+(File.Exists(version)?File.ReadAllText(version).Trim():"");
+        }
+
+        private static FileStream TryLease(string mods)
+        {
+            var lease = new FileStream(Path.Combine(Root(mods),".game-files.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.ReadWrite);
+            try { lease.Lock(0,1); return lease; }
+            catch (IOException e) when ((e.HResult & 65535) == 11 || (e.HResult & 65535) == 13 || (e.HResult & 65535) == 33)
+            {
+                lease.Dispose();
+                return null;
+            }
+            catch { lease.Dispose(); throw; }
+        }
+
+        // All replaces happen within the same filesystem. Old files are outside Mods.
+        private static void Publish(string folder, string target, string root)
+        {
+            string cache = Path.Combine(root,"launcher","workshop-previous");
+            Directory.CreateDirectory(cache);
+            string token = Guid.NewGuid().ToString("N");
+            string next = Path.Combine(cache,token+".new");
+            string backup = Path.Combine(cache,token+".old");
+            string journal = Path.Combine(cache,"pending");
+            if (File.Exists(journal)) throw new IOException("上次安装中断，请先重新打开启动器恢复");
+            try {
+                MoveDirectoryCrossSafe(folder,next);
+                if (!Directory.Exists(target)) { Directory.Move(next,target); return; }
+                string name=Path.GetFileName(target);
+                if (name.StartsWith(".")) throw new IOException("模组目录无效");
+                if (name.IndexOfAny(new[]{'\n','\r'})>=0) throw new IOException("模组目录名称无效");
+                File.WriteAllLines(journal+".tmp",new[]{token,name});
+                File.Move(journal+".tmp",journal);
+                try {
+                    Directory.Move(target,backup);
+                    Directory.Move(next,target);
+                } catch {
+                    if (!Directory.Exists(target) && Directory.Exists(backup)) Directory.Move(backup,target);
+                    if (Directory.Exists(target)) File.Delete(journal);
+                    throw;
+                }
+                File.Move(journal,Path.Combine(cache,token+".info"));
+            } finally {
+                if (Directory.Exists(next)) Directory.Delete(next,true);
+            }
+        }
+
+		public static bool Install(string stage, string modsRoot, Version gameVersion, string expectedInstall, out string problems)
 		{
 			problems = "";
 			try
 			{
-				Directory.CreateDirectory(modsRoot);
 				var found = new List<string>();
 				FindMods(stage, 0, found);
 				if (found.Count == 0)
@@ -35,10 +94,16 @@ namespace PortWorkshop
 					return false;
 				}
 
-				var issueList = new List<string>();
+
 				lock (installGate)
 				{
-					var present = IndexInstalledByPackageId(modsRoot);
+					using var lease = TryLease(modsRoot);
+                    if (lease == null) { problems = "RG_BUSY"; return false; }
+                    string root=Root(modsRoot);
+                    if (Directory.Exists(Path.Combine(root,"versions",".switch-pending"))) throw new IOException("请先恢复游戏版本");
+                    if(Installation(modsRoot)!=expectedInstall) throw new IOException("下载期间已切换本体，原模组未更改，请确认版本后重试");
+                    Directory.CreateDirectory(modsRoot);
+                    var present = IndexInstalledByPackageId(modsRoot);
 					foreach (string folder in found)
 					{
 						string about = AboutFile(folder, true);
@@ -52,12 +117,8 @@ namespace PortWorkshop
 							target = same.FirstOrDefault(f => WorkshopItem(f) == item)
 								?? same.FirstOrDefault(f => item == 0 || WorkshopItem(f) == 0);
 						}
-						if (target != null)
-						{
-							Directory.Delete(target, true);
-						}
-						else
-						{
+                        if (target == null)
+                        {
 							target = Path.Combine(modsRoot, Path.GetFileName(folder));
 							for (int n = 2; Directory.Exists(target); n++)
 							{
@@ -65,7 +126,17 @@ namespace PortWorkshop
 							}
 						}
 
-						MoveDirectoryCrossSafe(folder, target);
+						if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(name))
+                            throw new IOException("无法识别模组元数据");
+                        if (HasAssemblies(folder))
+                        {
+                            Version v=gameVersion ?? new Version(1,7);
+                            string report=PortPlatform.PrepareModFolder(folder,v.Major,v.Minor,out string[] errors);
+                            Console.WriteLine("[workshop-host] prep " + shown + ": " + report);
+                            if (errors!=null && errors.Length>0)
+                                throw new IOException("预编译失败，已保留原模组 · " + string.Join("; ",errors.Take(2)));
+                        }
+                        Publish(folder,target,root);
 						if (!string.IsNullOrEmpty(id))
 						{
 							if (!present.TryGetValue(id, out List<string> list))
@@ -78,24 +149,6 @@ namespace PortWorkshop
 							}
 						}
 
-						if (HasAssemblies(target))
-						{
-							try
-							{
-								Version v = gameVersion ?? new Version(1, 7);
-								string report = PortPlatform.PrepareModFolder(target, v.Major, v.Minor, out string[] unprepared);
-								Console.WriteLine("[workshop-host] prep " + shown + ": " + report);
-								if (unprepared != null && unprepared.Length > 0)
-								{
-									issueList.Add("预编译警告：" + string.Join("; ", unprepared.Take(2)));
-								}
-							}
-							catch (Exception e)
-							{
-								issueList.Add("预编译失败：" + e.Message);
-								Console.WriteLine("[workshop-host] prep failed for " + shown + ": " + e);
-							}
-						}
 					}
 					try
 					{
@@ -105,12 +158,13 @@ namespace PortWorkshop
 					{
 					}
 				}
-				problems = string.Join("; ", issueList);
+
 				return true;
 			}
 			catch (Exception e)
 			{
-				problems = e.Message;
+				try { PortPlatform.ReleaseModPrep(); } catch { }
+                problems = e.Message;
 				Console.WriteLine("[workshop-host] install failed: " + e);
 				return false;
 			}
@@ -221,17 +275,8 @@ namespace PortWorkshop
 			}
 		}
 
-		private static bool HasAssemblies(string folder)
-		{
-			try
-			{
-				return Directory.EnumerateFiles(folder, "*.dll", SearchOption.AllDirectories).Any();
-			}
-			catch (Exception)
-			{
-				return false;
-			}
-		}
+        private static bool HasAssemblies(string folder) =>
+            Directory.EnumerateFiles(folder,"*",SearchOption.AllDirectories).Any(PortPlatform.IsModAssembly);
 
 		private static ulong WorkshopItem(string folder)
 		{
@@ -323,7 +368,6 @@ namespace PortWorkshop
 			Directory.CreateDirectory(ipcDir);
 
 			Downloads.ModsFolder = Path.Combine(extDir, "game", "Mods");
-			Directory.CreateDirectory(Downloads.ModsFolder);
 			Downloads.GameVersion = ReadGameVersion(Path.Combine(extDir, "game", "Version.txt"));
 			LoadAndApplyNetConfig(ipcDir);
 

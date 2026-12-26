@@ -17,7 +17,7 @@ mkdir -p build
 {
   echo "-nologo -target:library -optimize+ -nullable:disable -langversion:latest -nostdlib+ -noconfig -deterministic+"
   echo "-out:build/PortHooks.dll"
-  for f in System.Runtime System.Runtime.Loader System.Console System.Collections System.Collections.Concurrent System.Runtime.InteropServices System.Linq System.Threading System.Threading.Thread System.Security.Cryptography System.Reflection.Primitives System.Reflection.Emit.ILGeneration System.Reflection.Emit.Lightweight System.Reflection.Emit System.Threading.Tasks.Parallel System.Memory System.Net.Primitives System.Net.Http System.Private.Uri System.Private.CoreLib netstandard; do echo "-r:\"$(cygpath -w "$RT/$f.dll")\""; done
+  for f in System.Runtime System.Runtime.Loader System.Console System.Collections System.Collections.Concurrent System.Runtime.InteropServices System.Linq System.Private.Xml System.Private.Xml.Linq System.Threading System.Threading.Thread System.Security.Cryptography System.Reflection.Primitives System.Reflection.Emit.ILGeneration System.Reflection.Emit.Lightweight System.Reflection.Emit System.Threading.Tasks.Parallel System.Memory System.Net.Primitives System.Net.Http System.Private.Uri System.Private.CoreLib netstandard; do echo "-r:\"$(cygpath -w "$RT/$f.dll")\""; done
   echo "-r:\"$(cygpath -w "$CECIL/Mono.Cecil.dll")\""
   # Harmony's own types, for hooks/HarmonyCompat.cs (the Harmony mod's 1.7 build; at run time it is the game folder's copy).
   echo "-r:\"$(cygpath -w "$HARMONY_DLL")\""

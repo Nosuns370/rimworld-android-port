@@ -58,9 +58,10 @@ namespace PortMobile
 		private static int probeNext;
 		private static readonly Stopwatch sinceLoad = new Stopwatch();
 		private static long nextTrimCheck;
-		private static DateTime lastTrimReqUtc;
+		private static DateTime lastTrimReqUtc, lastBackgroundUtc;
+        private static bool lastEmergencyCritical;
 		private static readonly Stopwatch sinceEmergencyTrim = new Stopwatch();
-		private static string trimReqPath;
+		private static string trimReqPath, backgroundPath;
 
 		internal static string AuditSummary()
 		{
@@ -78,6 +79,7 @@ namespace PortMobile
 		{
 			enabled = Settings.Get("trimAfterLoad", 1) != 0;
 			trimReqPath = Path.Combine(AppContext.BaseDirectory, ".memtrim_req");
+            backgroundPath = Path.Combine(AppContext.BaseDirectory, ".background_req");
 			Settings.Changed += ReloadFromSettings;
 			harmony.Patch(AccessTools.Method(typeof(Game), nameof(Game.FinalizeInit)), postfix: new HarmonyMethod(typeof(MemTrim), nameof(AfterGameInit)));
 			// The defs loaded again without a restart (another language chosen): the same leftovers as after the start.
@@ -139,7 +141,8 @@ namespace PortMobile
 			if (nowMs >= nextTrimCheck)
 			{
 				nextTrimCheck = nowMs + 500;
-				PollExternalTrimSignal();
+				PollExternalTrimSignal(backgroundPath,ref lastBackgroundUtc);
+                PollExternalTrimSignal(trimReqPath,ref lastTrimReqUtc);
 			}
 			if (enabled && loaded != null && !LongEventHandler.AnyEventNowOrWaiting && ++framesAfterLoad >= trimFrames)
 			{
@@ -279,21 +282,15 @@ namespace PortMobile
 			return 0;
 		}
 
-		private static void PollExternalTrimSignal()
-		{
-			try
-			{
-				if (string.IsNullOrEmpty(trimReqPath))
-				{
-					return;
-				}
-				DateTime mtime = File.GetLastWriteTimeUtc(trimReqPath);
-				if (mtime.Year <= 1601 || mtime == lastTrimReqUtc)
-				{
-					return;
-				}
-				string content = File.ReadAllText(trimReqPath).Trim();
-				lastTrimReqUtc = mtime;
+        private static void PollExternalTrimSignal(string path,ref DateTime seen)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path)) return;
+                DateTime mtime = File.GetLastWriteTimeUtc(path);
+                if (mtime.Year <= 1601 || mtime == seen) return;
+                string content = File.ReadAllText(path).Trim();
+                seen = mtime;
 				if (string.IsNullOrEmpty(content))
 				{
 					return;
@@ -306,7 +303,8 @@ namespace PortMobile
 					return;
 				if (parts[0] == "trim" && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int level))
 				{
-					int evictSec = level >= 15 ? 15 : (level >= 10 ? 30 : 60);
+					if (level==20) return; // UI hidden is not a running-critical memory request.
+                    int evictSec = level >= 15 ? 15 : (level >= 10 ? 30 : 60);
 					SafeEmergencyTrim("system trim level " + level, evictSec, level >= 15);
 				}
 				else if (parts.Length >= 2 && parts[0] == "bg" && parts[1] == "1")
@@ -319,7 +317,7 @@ namespace PortMobile
 						Find.TickManager.CurTimeSpeed = TimeSpeed.Paused;
 						Console.WriteLine("[mobile] paused game tick on background");
 					}
-					SafeEmergencyTrim("background", 60, false);
+					// Background alone does not imply memory pressure. A real trim is signalled separately.
 				}
 			}
 			catch (Exception)
@@ -331,11 +329,14 @@ namespace PortMobile
 		{
 			try
 			{
-				if (sinceEmergencyTrim.IsRunning && sinceEmergencyTrim.Elapsed.TotalSeconds < 8.0)
+				// Let the first critical warning supersede a recent mild one.
+                if (sinceEmergencyTrim.IsRunning && sinceEmergencyTrim.Elapsed.TotalSeconds < 8.0
+                    && (!allowGen1 || lastEmergencyCritical))
 				{
 					return;
 				}
-				sinceEmergencyTrim.Restart();
+				lastEmergencyCritical = allowGen1;
+                sinceEmergencyTrim.Restart();
 				bool swapValid = ReadResidentAndSwap(out long residentBefore, out long swapped);
 				int xmlNodes = DropXmlLeftovers();
 				int pooled = EmptyArrayPools();

@@ -132,6 +132,7 @@ final class LauncherBackend
     static final class ModImportResult
     {
         int importedMods;
+        String failure="";
         int extractedFiles;
         long extractedBytes;
         final List<String> modNames = new ArrayList<String>();
@@ -241,33 +242,95 @@ final class LauncherBackend
     // One installation per Mods directory. A user deletion must stay deleted.
     static synchronized void installBundledTPS(Context c)
     {
+        if (LauncherTaskManager.hasExclusiveGameCoreTask() || isGameProcessRunning(c)) return;
+        File dir=modsDir(c);
+        if (new File(dir,".rimegua-tps-installed-1").exists() &&
+            (!new File(dir,"RimeGuaTPS/About").isDirectory() || new File(dir,"RimeGuaTPS/About/Preview.png").exists())) return;
+        try (GameFiles guard=new GameFiles(c)) { seedTPS(c); }
+        catch (IOException ignored) { } // Game/installer owns this path. Retry on next dashboard refresh.
+    }
+
+    private static final String TPS_ID="rimegua.mobile.tps";
+    static String bundledTPS(Context c) {
+        try(InputStream in=c.getAssets().open("bundled/RimeGuaTPS/About/About.xml")) {
+            ModIdentity.Metadata m=ModIdentity.parse(in);
+            if(TPS_ID.equals(m.id) && !m.version.isEmpty()) return m.version;
+        } catch(IOException ignored) {}
+        return "不可用";
+    }
+    static String installedTPS(Context c) {
+        File dir=new File(modsDir(c),"RimeGuaTPS");
+        if(!dir.exists()) return "未安装";
+        try {
+            ModIdentity.Metadata m=ModIdentity.read(dir);
+            if(TPS_ID.equals(m.id) && !m.version.isEmpty()) return m.version;
+        } catch(IOException ignored) {}
+        return "未识别";
+    }
+
+    static synchronized void updateTPS(Context c) throws IOException {
+        try (GameFiles guard=new GameFiles(c)) {
+            File root=modsDir(c), active=new File(root,"RimeGuaTPS");
+            if (!root.isDirectory()) throw new IOException("请先导入游戏");
+            File[] all=root.listFiles();
+            if(all==null) throw new IOException("无法读取模组目录");
+            for (File f:all) {
+                if(!f.isDirectory() || f.getName().startsWith(".")) continue;
+                boolean match=ModIdentity.matches(f,TPS_ID);
+                if (f.equals(active) && !match) throw new IOException("目录被其他模组占用，已保留原文件");
+                if (!f.equals(active) && match) throw new IOException("已在 "+f.getName()+" 安装独立版本，请从原目录管理");
+            }
+            File stage=java.nio.file.Files.createTempDirectory(new File(extDir(c),"launcher").toPath(),"tps-next-").toFile();
+            VersionMoves tx=new VersionMoves(extDir(c),versionsDir(c));
+            try {
+                stageTPS(c,stage);
+                tx.begin();
+                try {
+                    if(active.exists()) LaunchProfile.archive(tx,c,active);
+                    tx.move(stage,active);
+                    tx.finish();
+                } catch(IOException e) {tx.recover();throw e;}
+                invalidateModIndexCache(c);
+            } finally {
+                if(!new File(versionsDir(c),".switch-pending").exists() && stage.exists()) deleteRecursive(stage);
+            }
+        }
+    }
+
+    private static void seedTPS(Context c)
+    {
         if (extDir(c) == null || !new File(gameDir(c), "Data/Core").isDirectory()) return;
         File root = modsDir(c);
         File done = new File(root, ".rimegua-tps-installed-1");
-        if (done.exists()) return;
+        if (done.exists()) {
+            File about = new File(root,"RimeGuaTPS/About");
+            File preview = new File(about,"Preview.png");
+            if (!about.isDirectory() || preview.exists()) return;
+            try {
+                if(!ModIdentity.matches(about.getParentFile(),TPS_ID)) return;
+                File part = File.createTempFile(".tps-", ".tmp", about);
+                try (java.io.InputStream image = c.getAssets().open("bundled/RimeGuaTPS/About/Preview.png")) {
+                    java.nio.file.Files.copy(image, part.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    java.nio.file.Files.move(part.toPath(),preview.toPath());
+                } finally { part.delete(); }
+            } catch (Exception e) { android.util.Log.w("RimeGua","TPS cover deferred",e); }
+            return;
+        }
         File temp = null;
         try {
             if (!root.isDirectory() && !root.mkdirs()) return;
             File dest = new File(root, "RimeGuaTPS");
-            if (root.list() == null) return;
-            Map<String, ModMeta> known = new java.util.HashMap<>();
-            scanModsInRoot(root, known);
-            if (dest.exists() || known.containsKey("rimegua.mobile.tps")) {
-                done.createNewFile();
-                return;
+            if (dest.exists()) {done.createNewFile();return;}
+            File[] dirs=root.listFiles();
+            if(dirs==null) return;
+            for(File dir:dirs) {
+                if(dir.isDirectory() && !dir.getName().startsWith(".") && ModIdentity.matches(dir,TPS_ID)) {
+                    done.createNewFile();
+                    return;
+                }
             }
             temp = java.nio.file.Files.createTempDirectory(root.toPath(), ".tps-").toFile();
-            byte[] buf = new byte[32768];
-            for (String name : new String[]{"About/About.xml","1.7/Assemblies/RimeGuaTPS.dll"}) {
-                File f = new File(temp, name);
-                if (!f.getParentFile().mkdirs()) throw new java.io.IOException("Cannot stage TPS");
-                try (java.io.InputStream in = c.getAssets().open("bundled/RimeGuaTPS/"+name);
-                     java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
-                    int n;
-                    while ((n=in.read(buf))!=-1) out.write(buf,0,n);
-                }
-                if (f.length()==0) throw new java.io.IOException("Empty TPS asset");
-            }
+            stageTPS(c,temp);
             if (LauncherTaskManager.hasExclusiveGameCoreTask() || dest.exists()) return;
             if (temp.renameTo(dest)) { temp=null; done.createNewFile(); }
         } catch (Exception e) {
@@ -275,6 +338,22 @@ final class LauncherBackend
         } finally {
             if (temp!=null) deleteRecursive(temp);
         }
+    }
+
+    private static void stageTPS(Context c,File temp) throws IOException {
+            byte[] buf = new byte[32768];
+            for (String name : new String[]{"About/About.xml","About/Preview.png","1.7/Assemblies/RimeGuaTPS.dll"}) {
+                File f = new File(temp, name);
+                if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new java.io.IOException("Cannot stage TPS");
+                try (java.io.InputStream in = c.getAssets().open("bundled/RimeGuaTPS/"+name);
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                    int n;
+                    while ((n=in.read(buf))!=-1) out.write(buf,0,n);
+                }
+                if (f.length()==0) throw new java.io.IOException("Empty TPS asset");
+            }
+            ModIdentity.Metadata m=ModIdentity.read(temp);
+            if(!TPS_ID.equals(m.id) || m.version.isEmpty()) throw new IOException("内置 TPS+ 信息不完整");
     }
 
     static File modsDir(Context c)
@@ -1791,33 +1870,22 @@ final class LauncherBackend
     static boolean writeUtf8Atomic(File f, String content)
     {
         if (f == null) return false;
+        File tmp = null;
         try
         {
-            File parent = f.getParentFile();
-            if (parent != null) parent.mkdirs();
-            File tmp = new File(parent, f.getName() + ".tmp");
-            FileOutputStream out = new FileOutputStream(tmp);
-            try
-            {
+            File parent = f.getAbsoluteFile().getParentFile();
+            if (!parent.isDirectory() && !parent.mkdirs()) return false;
+            tmp = File.createTempFile(".rg-", ".tmp", parent);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(content.getBytes("UTF-8"));
-                out.flush();
+                out.getFD().sync();
             }
-            finally
-            {
-                out.close();
-            }
-            if (tmp.renameTo(f))
-            {
-                return true;
-            }
-            boolean ok = writeUtf8(f, content);
-            if (tmp.exists()) tmp.delete();
-            return ok;
+            java.nio.file.Files.move(tmp.toPath(),f.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return true;
         }
-        catch (Throwable ignored)
-        {
-            return writeUtf8(f, content);
-        }
+        catch (Exception e) { return false; }
+        finally { if (tmp != null && tmp.exists()) tmp.delete(); }
     }
 
     static void copyFile(File src, File dst) throws IOException
@@ -1949,7 +2017,7 @@ final class LauncherBackend
         for (String l : out) sb.append(l).append('\n');
         String updated = sb.toString();
         if (raw.equals(updated)) return;
-        writeUtf8Atomic(f, updated);
+        if (!writeUtf8Atomic(f, updated)) throw new IllegalStateException("保存失败 " + f.getName());
     }
 
     static String getKv(File f, String key, String defVal)
@@ -2563,6 +2631,9 @@ final class LauncherBackend
         {
             envUpdates.put("DOTNET_EnableWriteXorExecute", "0");
         }
+        if (!"fast".equals(profile) && !"balanced".equals(profile) && !"lowmem".equals(profile))
+            throw new IllegalArgumentException("未知预设");
+        mobUpdates.put("selectedPerfProfile", profile);
         String prevEnv = env.isFile() ? readUtf8(env) : null;
         setKvs(env, envUpdates);
         try
@@ -2579,9 +2650,13 @@ final class LauncherBackend
 
     static String currentPerfProfile(Context c)
     {
+        // Guard overrides are the effective values, not the user's choice.
+        String chosen = getKv(mobileTxtFile(c), "selectedPerfProfile", "");
+        if ("fast".equals(chosen) || "lowmem".equals(chosen) || "balanced".equals(chosen)) return chosen;
         LinkedHashMap<String, String> env = readKv(runtimeEnvFile(c));
         String gc = effectiveGcConserveMemory(c, 0L);
         String pgo = env.containsKey("DOTNET_TieredPGO") ? env.get("DOTNET_TieredPGO") : "1";
+        if ("1".equals(pgo)) return "balanced";
         if ("7".equals(gc) || "8".equals(gc) || "9".equals(gc)) return "lowmem";
         if ("0".equals(pgo)) return "fast";
         return "balanced";
@@ -2775,6 +2850,38 @@ final class LauncherBackend
 
     // ---- Real PC Mod Zip & Folder Importer (handles 1 mod zip or giant multi-mod pack zip!) ----
 
+    // Commit whole roots only. Never mix an incomplete import with a working installation.
+    private static void publishImport(Context c,File stage,AtomicBoolean cancel,ModImportResult res) throws IOException {
+        File[] folders=stage.listFiles();
+        if(folders==null || folders.length==0 || (cancel!=null && cancel.get())) return;
+        for(File f:folders) {
+            if(findAboutXml(f)==null || f.getName().startsWith(".")) throw new IOException("缺少 About.xml · "+f.getName());
+            File target=new File(modsDir(c),f.getName());
+            if(target.exists()) {
+                if(!ModIdentity.samePackage(target,f))
+                    throw new IOException("同名目录属于其他模组 · "+f.getName());
+            }
+        }
+        VersionMoves tx=new VersionMoves(extDir(c),versionsDir(c));
+        tx.begin();
+        try {
+            for(File f:folders) {
+                if(cancel!=null && cancel.get()) throw new IOException("导入已取消");
+                File target=new File(modsDir(c),f.getName());
+                if(target.exists()) LaunchProfile.archive(tx,c,target);
+                tx.move(f,target);
+            }
+            tx.finish();
+        } catch(Exception error) {tx.recover(); throw error;}
+        for(File f:folders) res.modNames.add(f.getName());
+        res.importedMods+=folders.length;
+    }
+
+    private static void discardStage(Context c,File stage) {
+        if(stage!=null && stage.isDirectory() && !new File(versionsDir(c),".switch-pending").exists())
+            deleteRecursive(stage);
+    }
+
     static ModImportResult importModZips(Context c, List<android.net.Uri> uris, AtomicBoolean cancel, ProgressCallback cb)
     {
         ModImportResult res = new ModImportResult();
@@ -2794,6 +2901,7 @@ final class LauncherBackend
             if (cb != null) cb.onProgress(5, "正在分析压缩包结构：" + zipLabel + " ...");
 
             // Copy URI to a temp file so we can inspect with ZipFile cleanly (handles UTF-8 & GBK & random access!)
+            File stage=null;
             File tmpZip = new File(c.getCacheDir(), "import_mod_" + u + ".zip");
             try
             {
@@ -2823,7 +2931,7 @@ final class LauncherBackend
                         String nm = ZipNames.decode(ze.getName()).replace('\\', '/');
                         while (nm.startsWith("/")) nm = nm.substring(1);
                         String low = nm.toLowerCase(Locale.US);
-                        if (low.endsWith("about/about.xml"))
+                        if (low.equals("about/about.xml") || low.endsWith("/about/about.xml"))
                         {
                             String pref = nm.substring(0, nm.length() - "about/about.xml".length());
                             if (prefixSet.add(pref)) modPrefixes.add(pref);
@@ -2836,12 +2944,10 @@ final class LauncherBackend
                         continue;
                     }
 
-                    // Sort prefixes longest-first so nested matching picks exact mod root
-                    Collections.sort(modPrefixes, new Comparator<String>()
-                    {
-                        @Override public int compare(String a, String b) { return Integer.compare(b.length(), a.length()); }
-                    });
-
+                    // Internal version folders can contain legacy About.xml files.
+                    modPrefixes.removeIf(pref -> ModPrepStatus.internalVersion(pref,prefixSet));
+                    stage=java.nio.file.Files.createTempDirectory(extDir(c).toPath(),".mod-import-").toFile();
+                    Set<String> names=new HashSet<>();
                     Map<String, String> prefixToTargetName = new LinkedHashMap<String, String>();
                     for (String pref : modPrefixes)
                     {
@@ -2849,10 +2955,10 @@ final class LauncherBackend
                         String folder = clean.isEmpty() ? fallbackModFolder : (clean.contains("/") ? clean.substring(clean.lastIndexOf('/') + 1) : clean);
                         folder = sanitizeName(folder);
                         if (folder.isEmpty()) folder = fallbackModFolder;
+                        if(folder.startsWith(".") || !names.add(folder.toLowerCase(Locale.ROOT)))
+                            throw new IOException("压缩包中目录重复或无效 · "+folder);
                         prefixToTargetName.put(pref, folder);
-                        res.modNames.add(folder);
                     }
-                    res.importedMods += modPrefixes.size();
                     if (cb != null) cb.onProgress(15, "识别到 " + modPrefixes.size() + " 个模组，开始解压导入...");
 
                     // Pass 2: extract entries into game/Mods/<targetFolder>/
@@ -2869,20 +2975,13 @@ final class LauncherBackend
                         while (nm.startsWith("/")) nm = nm.substring(1);
                         if (nm.contains("../") || nm.startsWith("..")) continue;
 
-                        String matchedPref = null;
-                        for (String pref : modPrefixes)
-                        {
-                            if (pref.isEmpty() || nm.startsWith(pref))
-                            {
-                                matchedPref = pref;
-                                break;
-                            }
-                        }
+                        String matchedPref=ModPrepStatus.owner(nm,prefixToTargetName.keySet());
                         if (matchedPref == null) continue;
                         String relInside = nm.substring(matchedPref.length());
                         if (relInside.isEmpty()) continue;
                         String targetFolder = prefixToTargetName.get(matchedPref);
-                        File outFile = new File(new File(modsRoot, targetFolder), relInside);
+                        if(relInside.startsWith("/") || relInside.equals("..") || relInside.endsWith("/..")) throw new IOException("文件路径异常");
+                        File outFile = new File(new File(stage, targetFolder), relInside);
                         File parent = outFile.getParentFile();
                         if (parent != null) parent.mkdirs();
                         InputStream zin = zf.getInputStream(ze);
@@ -2907,13 +3006,17 @@ final class LauncherBackend
                     }
                 }
                 finally { zf.close(); }
+                publishImport(c,stage,cancel,res);
             }
-            catch (Throwable e)
+            catch (Exception e)
             {
-                if (cb != null) cb.onProgress(100, "解压 " + zipLabel + " 出错：" + e.getMessage());
+                res.failure="导入 "+zipLabel+" 失败 · "+e.getMessage();
+                if (cb != null) cb.onProgress(100,res.failure);
+                break;
             }
             finally
             {
+                discardStage(c,stage);
                 tmpZip.delete();
             }
         }
@@ -2927,16 +3030,20 @@ final class LauncherBackend
         ModImportResult res = new ModImportResult();
         File modsRoot = modsDir(c);
         modsRoot.mkdirs();
+        File stage=null;
         try
         {
+            stage=java.nio.file.Files.createTempDirectory(extDir(c).toPath(),".mod-import-").toFile();
             String rootDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
             if (cb != null) cb.onProgress(10, "正在遍历所选文件夹中的模组目录...");
-            importTreeNode(c, treeUri, rootDocId, sanitizeName(docIdLeaf(rootDocId)), 0, modsRoot, res, cancel, cb);
+            importTreeNode(c, treeUri, rootDocId, sanitizeName(docIdLeaf(rootDocId)), 0, stage, res, cancel, cb);
+            publishImport(c,stage,cancel,res);
         }
-        catch (Throwable e)
+        catch (Exception e)
         {
-            if (cb != null) cb.onProgress(100, "文件夹导入出错：" + e.getMessage());
-        }
+            res.failure="文件夹导入出错 · "+e.getMessage();
+            if (cb != null) cb.onProgress(100, res.failure);
+        } finally { discardStage(c,stage); }
         if (res.importedMods > 0) invalidateModIndexCache(c);
         return res;
     }
@@ -2948,7 +3055,7 @@ final class LauncherBackend
         return idx >= 0 && idx + 1 < docId.length() ? docId.substring(idx + 1) : docId;
     }
 
-    private static void importTreeNode(Context c, android.net.Uri treeUri, String docId, String dirName, int depth, File modsRoot, ModImportResult res, AtomicBoolean cancel, ProgressCallback cb)
+    private static void importTreeNode(Context c, android.net.Uri treeUri, String docId, String dirName, int depth, File modsRoot, ModImportResult res, AtomicBoolean cancel, ProgressCallback cb) throws IOException
     {
         if (depth > 3 || (cancel != null && cancel.get())) return;
         android.net.Uri childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
@@ -2959,7 +3066,7 @@ final class LauncherBackend
             android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
         }, null, null, null);
-        if (cur == null) return;
+        if (cur==null) throw new IOException("无法列出文件夹");
         try
         {
             while (cur.moveToNext())
@@ -2981,10 +3088,9 @@ final class LauncherBackend
             String targetName = sanitizeName(dirName);
             if (targetName.isEmpty()) targetName = "Mod_" + (res.importedMods + 1);
             File dst = new File(modsRoot, targetName);
+            if(targetName.startsWith(".") || dst.exists()) throw new IOException("模组目录重复或无效 · "+targetName);
             copyDocumentTreeRecursive(c, treeUri, docId, dst, res, cancel);
-            res.importedMods++;
-            res.modNames.add(targetName);
-            if (cb != null) cb.onProgress(Math.min(95, 10 + res.importedMods * 5), "已导入模组：" + targetName + "（累计 " + res.importedMods + " 个）");
+            if(cb!=null) cb.onProgress(50,"已准备 "+targetName);
             return;
         }
         for (String[] ch : childDirs)
@@ -2993,7 +3099,7 @@ final class LauncherBackend
         }
     }
 
-    private static void copyDocumentTreeRecursive(Context c, android.net.Uri treeUri, String docId, File dstDir, ModImportResult res, AtomicBoolean cancel)
+    private static void copyDocumentTreeRecursive(Context c, android.net.Uri treeUri, String docId, File dstDir, ModImportResult res, AtomicBoolean cancel) throws IOException
     {
         if (cancel != null && cancel.get()) return;
         dstDir.mkdirs();
@@ -3003,7 +3109,7 @@ final class LauncherBackend
             android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
         }, null, null, null);
-        if (cur == null) return;
+        if (cur==null) throw new IOException("无法列出文件夹");
         byte[] buf = new byte[32768];
         try
         {
@@ -3013,7 +3119,7 @@ final class LauncherBackend
                 String cid = cur.getString(0);
                 String cname = cur.getString(1);
                 String mime = cur.getString(2);
-                if (cname == null || cname.contains("..")) continue;
+                if (cname == null || cname.equals(".") || cname.equals("..") || cname.contains("/") || cname.contains("\\")) throw new IOException("文件名无效");
                 if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
                 {
                     copyDocumentTreeRecursive(c, treeUri, cid, new File(dstDir, cname), res, cancel);
@@ -3025,7 +3131,7 @@ final class LauncherBackend
                     try
                     {
                         InputStream in = c.getContentResolver().openInputStream(fileUri);
-                        if (in == null) continue;
+                        if (in == null) throw new IOException("无法读取 "+cname);
                         FileOutputStream out = new FileOutputStream(outFile);
                         try
                         {
@@ -3039,7 +3145,7 @@ final class LauncherBackend
                         }
                         finally { out.close(); in.close(); }
                     }
-                    catch (Throwable ignored) {}
+                    catch (Exception e) { throw new IOException("复制失败 · "+cname,e); }
                 }
             }
         }
@@ -3471,7 +3577,7 @@ final class LauncherBackend
         }
         sb.append("  </knownExpansions>\n");
         sb.append("</ModsConfigData>\n");
-        return writeUtf8(dst, sb.toString());
+        return writeUtf8Atomic(dst, sb.toString());
     }
 
     static void ensureDefaultModpackSeeded(Context c)
@@ -3552,15 +3658,8 @@ final class LauncherBackend
         if (safe.isEmpty()) return false;
         File cur = modsConfigFile(c);
         if (!cur.isFile()) return false;
-        try
-        {
-            copyFile(cur, new File(modpacksDir(c), safe + ".xml"));
-            return true;
-        }
-        catch (IOException e)
-        {
-            return false;
-        }
+        String xml=readUtf8(cur);
+        return !xml.isEmpty() && writeUtf8Atomic(new File(modpacksDir(c),safe+".xml"),xml);
     }
 
     private static String officialSteamIdForPkg(String norm)
@@ -3813,15 +3912,7 @@ final class LauncherBackend
 
     private static File findAboutXml(File dir)
     {
-        File a = new File(dir, "About/About.xml");
-        if (a.isFile()) return a;
-        File b = new File(dir, "about/about.xml");
-        if (b.isFile()) return b;
-        File c = new File(dir, "About/about.xml");
-        if (c.isFile()) return c;
-        File d = new File(dir, "about/About.xml");
-        if (d.isFile()) return d;
-        return null;
+        return ModIdentity.about(dir);
     }
 
     private static String extractXmlTagFallback(String raw, String tagName)
@@ -3890,8 +3981,8 @@ final class LauncherBackend
         File stamp = new File(dir, ".port17-prepared");
         if (stamp.isFile())
         {
-            m.hasPrepStamp = true;
             String st = readUtf8(stamp).trim();
+            m.hasPrepStamp = ModPrepStatus.verified(dir,st);
             int nl = st.indexOf('\n');
             m.prepRuleLine = nl > 0 ? st.substring(0, nl).trim() : st;
         }
@@ -3900,25 +3991,21 @@ final class LauncherBackend
         return m;
     }
 
-    private static int countDlls(File dir, int depth)
+    private static int countDlls(File dir,int depth)
     {
-        if (depth > 3) return 0;
-        File[] list = dir.listFiles();
-        if (list == null) return 0;
-        int n = 0;
-        for (File f : list)
-        {
-            if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".dll")) n++;
-            else if (f.isDirectory())
-            {
-                String nm = f.getName().toLowerCase(Locale.US);
-                if (nm.equals("assemblies") || nm.equals("1.7") || nm.equals("1.6") || nm.equals("common") || nm.equals("v1.7"))
-                {
-                    n += countDlls(f, depth + 1);
-                }
-            }
+        if (depth>6) return 0;
+        File[] files=dir.listFiles();
+        if(files==null) return 0;
+        int count=0;
+        for(File f:files) {
+            String n=f.getName().toLowerCase(Locale.ROOT);
+            if (n.startsWith(".") || n.equals("textures") || n.equals("languages") || n.equals("sounds")
+                || n.equals("defs") || n.equals("patches") || n.equals("source") || n.equals("about")
+                || (n.equals("rimunityruntime") && new File(f,"runtime.json").isFile())) continue;
+            if(f.isDirectory()) count+=countDlls(f,depth+1);
+            else if(ModPrepStatus.assembly(n)) count++;
         }
-        return n;
+        return count;
     }
 
     private static boolean hasChineseFolder(File modDir)
@@ -4003,7 +4090,7 @@ final class LauncherBackend
                 if (m.dllCount > 0 && !id.startsWith("ludeon.rimworld"))
                 {
                     rep.modsWithAssemblies++;
-                    if (m.hasPrepStamp && m.prepRuleLine != null && m.prepRuleLine.startsWith("v16"))
+                    if (m.hasPrepStamp && ModPrepStatus.current(m.prepRuleLine))
                     {
                         rep.preppedV16Count++;
                     }
@@ -6824,6 +6911,8 @@ final class LauncherBackend
             catch (Throwable ignored) {}
         }
 
+        // The live tree may be empty or already hold the incoming build until the journal commits.
+        if(new File(versionsDir(c),".switch-pending").exists()) return list;
         // Auto-seed or refresh active game from live game/ directory
         File g = gameDir(c);
         File verFile = new File(g, "Version.txt");
@@ -6879,7 +6968,7 @@ final class LauncherBackend
         return null;
     }
 
-    private static void saveVersionRegistry(Context c, List<GameVersionInfo> list)
+    private static boolean saveVersionRegistry(Context c, List<GameVersionInfo> list)
     {
         try
         {
@@ -6901,9 +6990,9 @@ final class LauncherBackend
             }
             root.put("activeId", activeId);
             root.put("versions", arr);
-            writeUtf8(versionRegistryFile(c), root.toString(2));
+            return writeUtf8Atomic(versionRegistryFile(c), root.toString(2));
         }
-        catch (Throwable ignored) {}
+        catch (Throwable ignored) { return false; }
     }
 
     static void bindModpackToVersion(Context c, String versionId, String modpackName)
@@ -6973,183 +7062,92 @@ final class LauncherBackend
             || low.endsWith(".dll");
     }
 
-    private static boolean moveEntryAtomic(File src, File dst)
+    static boolean recoverVersionSwitch(Context c)
     {
-        if (!src.exists()) return true;
-        if (dst.exists()) deleteRecursive(dst);
-        File p = dst.getParentFile();
-        if (p != null) p.mkdirs();
-        return src.renameTo(dst);
-    }
-
-    private static boolean stashLiveGameIntoSlot(Context c, String slotId, boolean isolateMods)
-    {
-        File slotDir = new File(versionsDir(c), slotId);
-        File coreDir = new File(slotDir, "core");
-        File origDst = new File(slotDir, "original");
-        coreDir.mkdirs();
-
-        Set<String> fixed = buildPortFixedNames(c);
-        File g = gameDir(c);
-        File[] entries = g.listFiles();
-        List<String> moved = new ArrayList<String>();
-        if (entries != null)
-        {
-            for (File f : entries)
-            {
-                if (isVersionOwnedGameEntry(f, fixed))
-                {
-                    String name = f.getName();
-                    if (!moveEntryAtomic(f, new File(coreDir, name)))
-                    {
-                        // Roll back entries already moved so game/ is never left half-empty.
-                        for (String m : moved)
-                        {
-                            moveEntryAtomic(new File(coreDir, m), new File(g, m));
-                        }
-                        return false;
-                    }
-                    moved.add(name);
-                }
-            }
+        if (!new File(versionsDir(c), ".switch-pending").exists() && !new File(LaunchProfile.previous(c),"pending").exists()) return true;
+        if (LauncherTaskManager.hasExclusiveGameCoreTask()) return false;
+        try (GameFiles guard = new GameFiles(c)) {
+            new VersionMoves(extDir(c),versionsDir(c)).recover();
+            invalidateModIndexCache(c);
+            return true;
+        } catch (IOException e) {
+            Diagnostics.trail(c,"version recovery: " + e);
+            return false;
         }
-        File origSrc = new File(extDir(c), "setup/original");
-        if (origSrc.isDirectory())
-        {
-            moveEntryAtomic(origSrc, origDst);
-        }
-        if (isolateMods)
-        {
-            File modsSrc = modsDir(c);
-            if (modsSrc.isDirectory())
-            {
-                moveEntryAtomic(modsSrc, new File(slotDir, "Mods"));
-            }
-        }
-        return true;
-    }
-
-    private static boolean restoreSlotIntoLiveGame(Context c, String slotId, boolean isolateMods)
-    {
-        File slotDir = new File(versionsDir(c), slotId);
-        File coreDir = new File(slotDir, "core");
-        if (!coreDir.isDirectory()) return false;
-        File g = gameDir(c);
-        g.mkdirs();
-        Set<String> fixed = buildPortFixedNames(c);
-        File[] entries = coreDir.listFiles();
-        if (entries != null)
-        {
-            for (File f : entries)
-            {
-                String low = f.getName().toLowerCase(Locale.US);
-                if (fixed.contains(low) || (low.startsWith("port") && low.endsWith(".dll")))
-                {
-                    if (new File(g, f.getName()).exists())
-                    {
-                        deleteRecursive(f);
-                    }
-                    else if (!moveEntryAtomic(f, new File(g, f.getName())))
-                    {
-                        return false;
-                    }
-                    continue;
-                }
-                if (!moveEntryAtomic(f, new File(g, f.getName()))) return false;
-            }
-        }
-        File origSrc = new File(slotDir, "original");
-        if (origSrc.isDirectory())
-        {
-            moveEntryAtomic(origSrc, new File(extDir(c), "setup/original"));
-        }
-        if (isolateMods)
-        {
-            File modsSrc = new File(slotDir, "Mods");
-            File modsDst = modsDir(c);
-            if (modsSrc.isDirectory())
-            {
-                if (!modsDst.exists()) moveEntryAtomic(modsSrc, modsDst);
-            }
-            else if (!modsDst.exists())
-            {
-                modsDst.mkdirs();
-            }
-        }
-        return true;
     }
 
     static String switchGameVersion(Context c, String targetId, ProgressCallback cb)
     {
-        stopGameProcess(c);
-        List<GameVersionInfo> list = listGameVersions(c);
-        GameVersionInfo cur = null, target = null;
-        for (GameVersionInfo v : list)
-        {
-            if (v.active) cur = v;
-            if (v.id.equals(targetId)) target = v;
-        }
-        if (target == null) return "未找到目标版本";
-        if (cur != null && cur.id.equals(target.id)) return null;
-
-        File targetCore = new File(new File(versionsDir(c), target.id), "core");
-        if (!new File(targetCore, "Assets.zip").isFile())
-        {
-            return "目标版本文件不完整，请重新导入";
-        }
-
-        if (cb != null) cb.onProgress(20, "保存当前版本模组排序...");
-        if (cur != null && cur.boundModpack != null && !cur.boundModpack.isEmpty())
-        {
-            saveCurrentAsModpack(c, cur.boundModpack);
-        }
-
-        if (cur != null)
-        {
-            if (cb != null) cb.onProgress(45, "归档当前版本 " + cur.name + "...");
-            if (!stashLiveGameIntoSlot(c, cur.id, cur.isolatedMods))
-            {
-                return "归档当前版本失败，请重试";
+        if (isGameProcessRunning(c)) return "请先保存并退出游戏，再切换版本";
+        try (GameFiles guard = new GameFiles(c)) {
+            File versions=versionsDir(c), game=gameDir(c);
+            VersionMoves tx=new VersionMoves(extDir(c),versions);
+            tx.recover();
+            List<GameVersionInfo> list=listGameVersions(c);
+            GameVersionInfo cur=null, target=null;
+            for (GameVersionInfo v : list) {
+                if (v.active) cur=v;
+                if (v.id.equals(targetId)) target=v;
             }
-        }
-
-        if (cb != null) cb.onProgress(70, "切换至 " + target.name + "...");
-        if (!restoreSlotIntoLiveGame(c, target.id, target.isolatedMods))
-        {
-            if (cur != null) restoreSlotIntoLiveGame(c, cur.id, cur.isolatedMods);
-            return "恢复目标版本失败，已自动回滚";
-        }
-
-        if (cur != null) cur.active = false;
-        target.active = true;
-        target.updatedAt = System.currentTimeMillis();
-        saveVersionRegistry(c, list);
-
-        // Clear Vulkan pipeline cache across engine version switch
-        File vk = vkPipelineCacheFile(c);
-        if (vk.isFile()) vk.delete();
-        File vkLegacy = new File(gameDir(c), "vk_pipeline_cache.bin");
-        if (vkLegacy.isFile()) vkLegacy.delete();
-
-        // Ensure port-owned assemblies (PortWindowing.dll, PortHooks.dll, etc.) are intact after version swap
-        Payload.ensure(c);
-        invalidateModIndexCache(c);
-
-        // Auto-apply bound modpack for target version
-        if (target.boundModpack != null && !target.boundModpack.isEmpty())
-        {
-            if (cb != null) cb.onProgress(90, "应用绑定模组方案：" + target.boundModpack);
-            for (ModpackInfo p : listModpacks(c))
-            {
-                if (p.name.equals(target.boundModpack))
-                {
-                    applyModpack(c, p);
-                    break;
-                }
+            if (target==null || cur==null) return "版本登记不完整，未切换";
+            if (cur.id.equals(target.id)) return null;
+            File from=new File(versions,cur.id), to=new File(versions,target.id);
+            if (!versions.getCanonicalFile().equals(from.getCanonicalFile().getParentFile())
+                || !versions.getCanonicalFile().equals(to.getCanonicalFile().getParentFile()))
+                return "版本路径无效";
+            File core=new File(to,"core");
+            if (findRimWorldRoot(core,0)==null || !readShortGameVersion(new File(core,"Version.txt")).startsWith("1.7.")
+                || new File(core,"Assets.zip").length()==0 || new File(core,"Assembly-CSharp.dll").length()==0)
+                return "目标版本不完整，请检查本体和 Data/Core";
+            String error=Payload.ensure(c);
+            if (error!=null) return error;
+            Set<String> fixed=buildPortFixedNames(c);
+            File[] live=game.listFiles(), incoming=core.listFiles();
+            if (live==null || incoming==null) return "无法读取版本目录";
+            if (cb!=null) cb.onProgress(15,"检查绑定排序…");
+            ModpackInfo bound=null;
+            if (target.boundModpack!=null && !target.boundModpack.isEmpty()) {
+                for (ModpackInfo p:listModpacks(c)) if (target.boundModpack.equals(p.name)) {bound=p;break;}
+                if (bound==null || readActiveModIds(bound.file).isEmpty()) return "目标版本绑定的排序不可用，请先解除绑定";
             }
-        }
-        if (cb != null) cb.onProgress(100, "已切换至 " + target.name);
-        return null;
+            if (cur.boundModpack!=null && !cur.boundModpack.isEmpty() && !saveCurrentAsModpack(c,cur.boundModpack))
+                return "无法备份当前排序，已取消切换";
+            tx.begin();
+            try {
+                tx.snapshot(versionRegistryFile(c));
+                if (bound!=null) tx.snapshot(modsConfigFile(c));
+                if (cb!=null) cb.onProgress(35,"归档当前版本…");
+                for (File f:live) if (isVersionOwnedGameEntry(f,fixed))
+                    tx.move(f,new File(from,"core/"+f.getName()));
+                File orig=new File(extDir(c),"setup/original");
+                if (orig.exists()) tx.move(orig,new File(from,"original"));
+                File mods=modsDir(c), shared=new File(versions,".shared-mods");
+                if ((cur.isolatedMods || target.isolatedMods) && mods.exists())
+                    tx.move(mods,cur.isolatedMods?new File(from,"Mods"):shared);
+                if (cb!=null) cb.onProgress(65,"恢复目标版本…");
+                for (File f:incoming) if (isVersionOwnedGameEntry(f,fixed)) tx.move(f,new File(game,f.getName()));
+                File source=new File(to,"original");
+                if (source.exists()) tx.move(source,orig);
+                File modSource=target.isolatedMods?new File(to,"Mods"):shared;
+                if ((cur.isolatedMods || target.isolatedMods) && modSource.exists()) tx.move(modSource,mods);
+                if (findRimWorldRoot(game,0)==null) throw new IOException("核心文件复核失败");
+                if (bound!=null && !applyModpack(c,bound)) throw new IOException("排序应用失败");
+                cur.active=false;
+                target.active=true;
+                target.updatedAt=System.currentTimeMillis();
+                if (!saveVersionRegistry(c,list)) throw new IOException("版本登记失败");
+                tx.finish();
+            } catch (Exception failure) {
+                try { tx.recover(); }
+                catch (IOException e) { return "切换中断，已保留恢复记录。请重开启动器 · "+e.getMessage(); }
+                return "已撤销切换 · "+failure.getMessage();
+            }
+            invalidateModIndexCache(c);
+            vkPipelineCacheFile(c).delete();
+            new File(game,"vk_pipeline_cache.bin").delete();
+            if (cb!=null) cb.onProgress(100,"已切换至 "+target.name);
+            return null;
+        } catch (Exception e) { return e.getMessage()==null?"版本切换中断":e.getMessage(); }
     }
 
     static boolean deleteGameVersion(Context c, String targetId)
@@ -7171,60 +7169,35 @@ final class LauncherBackend
         return true;
     }
 
-    static String stashActiveVersionForNewImport(Context c)
+    static String stashActiveVersionForNewImport(Context c) throws IOException
     {
         GameVersionInfo cur = getActiveGameVersion(c);
-        if (cur == null) return null;
-        if (cur.boundModpack != null && !cur.boundModpack.isEmpty())
-        {
-            saveCurrentAsModpack(c, cur.boundModpack);
-        }
-        if (!stashLiveGameIntoSlot(c, cur.id, cur.isolatedMods)) return null;
-        return cur.id;
+        if (cur==null || !gameIsReady(c)) return null;
+        if (cur.boundModpack!=null && !cur.boundModpack.isEmpty() && !saveCurrentAsModpack(c,cur.boundModpack))
+            throw new IOException("无法备份原版本启用配置");
+        File versions=versionsDir(c), slot=new File(versions,cur.id);
+        if(!versions.getCanonicalFile().equals(slot.getCanonicalFile().getParentFile())) throw new IOException("归档路径错误");
+        VersionMoves tx=new VersionMoves(extDir(c),versions);
+        tx.begin();
+        try {
+            tx.snapshot(versionRegistryFile(c));
+            tx.snapshot(modsConfigFile(c));
+            File[] entries=gameDir(c).listFiles();
+            if(entries==null) throw new IOException("无法读取游戏文件");
+            Set<String> fixed=buildPortFixedNames(c);
+            for(File f:entries) if(isVersionOwnedGameEntry(f,fixed)) tx.move(f,new File(slot,"core/"+f.getName()));
+            File original=new File(extDir(c),"setup/original");
+            if(original.exists()) tx.move(original,new File(slot,"original"));
+            if(cur.isolatedMods && modsDir(c).exists()) tx.move(modsDir(c),new File(slot,"Mods"));
+            tx.importStarted();
+            return cur.id;
+        } catch(IOException e) {tx.recover();throw e;}
     }
 
-    static void rollbackStashedVersion(Context c, String oldId)
+    static void rollbackStashedVersion(Context c,String oldId) throws IOException
     {
-        if (oldId == null || oldId.isEmpty()) return;
-        File coreDir = new File(new File(versionsDir(c), oldId), "core");
-        if (!coreDir.isDirectory()) return;
-        // Guard against double-rollback or an empty backup slot wiping live game/ permanently.
-        File[] coreEntries = coreDir.listFiles();
-        boolean hasGameFiles = false;
-        if (coreEntries != null)
-        {
-            for (File f : coreEntries)
-            {
-                String low = f.getName().toLowerCase(Locale.US);
-                if ("assets.zip".equals(low) || "version.txt".equals(low) || "assembly-csharp.dll".equals(low))
-                {
-                    hasGameFiles = true;
-                    break;
-                }
-            }
-        }
-        if (!hasGameFiles)
-        {
-            Diagnostics.trail(c, "rollback skipped for " + oldId + ": backup slot core/ has no game files");
-            return;
-        }
-        List<GameVersionInfo> list = listGameVersions(c);
-        boolean isolated = false;
-        for (GameVersionInfo v : list)
-        {
-            if (v.id.equals(oldId)) { isolated = v.isolatedMods; break; }
-        }
-        // Remove partial files left in game/
-        Set<String> fixed = buildPortFixedNames(c);
-        File[] entries = gameDir(c).listFiles();
-        if (entries != null)
-        {
-            for (File f : entries)
-            {
-                if (isVersionOwnedGameEntry(f, fixed)) deleteRecursive(f);
-            }
-        }
-        restoreSlotIntoLiveGame(c, oldId, isolated);
+        if(oldId==null) return;
+        try(GameFiles guard=new GameFiles(c)) {new VersionMoves(extDir(c),versionsDir(c)).recover();}
     }
 
     /**
@@ -7317,12 +7290,17 @@ final class LauncherBackend
         nv.versionText = fullVer;
         nv.dlcs = dlcs;
         List<ModpackInfo> packs = listModpacks(c);
-        nv.boundModpack = packs.isEmpty() ? "" : packs.get(0).name;
+        nv.boundModpack = "";
         nv.isolatedMods = false;
+        for(GameVersionInfo v:list) if(v.id.equals(oldActiveId) && v.isolatedMods) nv.isolatedMods=true;
         nv.active = true;
         nv.updatedAt = System.currentTimeMillis();
         list.add(0, nv);
-        saveVersionRegistry(c, list);
+        if (!saveVersionRegistry(c,list)) throw new IllegalStateException("版本登记失败");
+        if(oldActiveId!=null) {
+            try {new VersionMoves(extDir(c),versionsDir(c)).finish();}
+            catch(IOException e) {throw new IllegalStateException("无法提交版本归档",e);}
+        }
         return nv;
     }
 
@@ -7861,6 +7839,7 @@ final class LauncherBackend
         addShortcut(list, c, "versions", "多版本归档库", "已归档的备用游戏版本",      vers,     cachedOrNeg(cachedBytesByKey, "versions"));
         addShortcut(list, c, "modpacks", "模组包方案",   "已保存的多套排序配置",      packs,    cachedOrNeg(cachedBytesByKey, "modpacks"));
         addModBackupAndExportShortcuts(list, c);
+        if(LaunchProfile.previous(c).isDirectory()) addShortcut(list,c,"workshop-previous","更新前的模组","恢复存档环境需要的旧文件",LaunchProfile.previous(c),-1L);
         addShortcut(list, c, "texbak",   "贴图原图备份", "瘦身压缩前的可还原原图",    texBak,   cachedOrNeg(cachedBytesByKey, "texbak"));
         addShortcut(list, c, "cache",    "贴图缓存",     "ASTC 硬件贴图缓存目录",     texCache, cachedOrNeg(cachedBytesByKey, "cache"));
         addShortcut(list, c, "logs",     "日志与诊断",   "启动耗时与运行错误记录",    logs,     cachedOrNeg(cachedBytesByKey, "logs"));
@@ -8041,6 +8020,19 @@ final class LauncherBackend
         return s;
     }
 
+    // Run off the UI thread. Updating an existing stamp need not change the mod folder mtime.
+    static Map<String, Boolean> readPrepStates(Context c)
+    {
+        Map<String, Boolean> out = new HashMap<String, Boolean>();
+        File[] folders = modsDir(c).listFiles();
+        if (folders != null) for (File dir : folders)
+        {
+            if (dir.getName().startsWith(".")) continue;
+            out.put(dir.getAbsolutePath(), ModPrepStatus.verified(dir,readUtf8(new File(dir, ".port17-prepared"))));
+        }
+        return out;
+    }
+
     static void invalidateModIndexCache(Context c)
     {
         try
@@ -8100,7 +8092,7 @@ final class LauncherBackend
             if (raw.isEmpty()) return null;
             JSONObject root = new JSONObject(raw);
             // Schema 3 includes steamId, forceLoadAfter/Before, and dependency alternativePackageIds
-            if (root.optInt("schema", 1) < 3) return null;
+            if (root.optInt("schema", 1) < 7) return null;
             String savedFp = root.optString("fp", "");
             String liveFp = (knownLiveFp != null && !knownLiveFp.isEmpty()) ? knownLiveFp : computeModDirsFingerprint(c);
             if (savedFp.isEmpty() || !savedFp.equals(liveFp)) return null;
@@ -8119,7 +8111,8 @@ final class LauncherBackend
                 m.author = o.optString("au", "");
                 m.supportedVersions = o.optString("v", "");
                 m.dllCount = o.optInt("dll", 0);
-                m.preppedV16 = o.optBoolean("v16", false);
+                File cachedRoot=new File(m.absPath);
+                m.preppedV16 = !m.absPath.isEmpty() && ModPrepStatus.verified(cachedRoot,readUtf8(new File(cachedRoot,".port17-prepared")));
                 m.hasCnFolder = o.optBoolean("cn", false);
                 m.aiFileCount = o.optInt("ai", 0);
                 m.lastModified = o.optLong("lm", 0L);
@@ -8425,7 +8418,7 @@ final class LauncherBackend
         if (stamp.isFile())
         {
             String st = readUtf8(stamp).trim();
-            item.preppedV16 = st.startsWith("v16");
+            item.preppedV16 = ModPrepStatus.verified(dir,st);
         }
         item.dllCount = isOfficial ? 0 : countDlls(dir, 0);
         item.hasCnFolder = hasChineseFolder(dir);
@@ -8618,7 +8611,7 @@ final class LauncherBackend
                 arr.put(o);
             }
             JSONObject root = new JSONObject();
-            root.put("schema", 3);
+            root.put("schema", 7);
             root.put("fp", computeModDirsFingerprint(c));
             root.put("updatedAt", System.currentTimeMillis());
             root.put("mods", arr);
@@ -8813,6 +8806,7 @@ final class LauncherBackend
         addQuickFile(out, "ModsConfig.xml", "当前启用的全部模组顺序清单", modsConfigFile(c), false);
         addQuickFile(out, "mobile.txt", "Port17 移动端显示、触控与贴图设置", mobileTxtFile(c), false);
         addQuickFile(out, "runtime.env", "CoreCLR 启动环境变量（极速/均衡/省内存）", runtimeEnvFile(c), false);
+        addQuickFile(out, "引擎自检", "上次进入主菜单的运行参数",new File(ext,"logs/engine_audit.txt"),false);
         addQuickFile(out, "watch.txt", "每次启动进主菜单耗时与内存曲线", new File(ext, "logs/watch.txt"), true);
         addQuickFile(out, "Player.log", "Unity / 游戏主运行与红字堆栈日志（末尾 64 KB）", new File(rw, "Logs/Player.log"), true);
         addQuickFile(out, "Port17.log", "Port17 补丁与预编译运行日志（末尾 64 KB）", new File(rw, "Logs/Port17.log"), true);

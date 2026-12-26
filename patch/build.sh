@@ -10,7 +10,7 @@ mkdir -p build/patch
 {
   echo "-nologo -target:exe -optimize+ -nullable:disable -langversion:latest -nostdlib+ -noconfig -deterministic+"
   echo "-out:build/patch/patch.dll"
-  for f in System.Runtime System.Collections System.Console System.Linq System.IO.FileSystem System.Reflection System.Security.Cryptography System.Private.CoreLib netstandard; do echo "-r:\"$(cygpath -w "$NET8/$f.dll")\""; done
+  for f in System.Runtime System.Collections System.Console System.Linq System.Private.Xml System.Private.Xml.Linq System.IO.FileSystem System.Reflection System.Security.Cryptography System.Private.CoreLib netstandard; do echo "-r:\"$(cygpath -w "$NET8/$f.dll")\""; done
   echo "-r:\"$(cygpath -w "$CECIL/Mono.Cecil.dll")\""
   echo "-r:\"$(cygpath -w "$CECIL/Mono.Cecil.Rocks.dll")\""
   echo "patch/Patch.cs patch/ModPrep.cs"

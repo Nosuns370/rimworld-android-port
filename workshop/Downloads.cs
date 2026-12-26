@@ -711,7 +711,10 @@ namespace PortWorkshop
 			item.State = ItemState.Downloading;
 			item.DownloadedBytes = 0;
 			item.SpeedBytesPerSec = 0;
-			string stage = Path.Combine(StageRoot, item.Id.ToString());
+#if HEADLESS_WORKSHOP
+            string destination = HeadlessInstall.Installation(ModsFolder);
+#endif
+            string stage = Path.Combine(StageRoot, item.Id.ToString());
 			if (Directory.Exists(stage))
 			{
 				Directory.Delete(stage, true);
@@ -739,7 +742,13 @@ namespace PortWorkshop
 				item.Progress = 1f;
 				string problems;
 #if HEADLESS_WORKSHOP
-				bool ok = HeadlessInstall.Install(stage, ModsFolder, GameVersion, out problems);
+				bool ok;
+                while (!(ok = HeadlessInstall.Install(stage, ModsFolder, GameVersion, destination, out problems)) && problems=="RG_BUSY")
+                {
+                    item.Error="已下载，退出游戏或任务完成后安装";
+                    await Task.Delay(1500,ct);
+                    ct.ThrowIfCancellationRequested();
+                }
 				if (!ok)
 				{
 					throw new Exception(problems.Length > 0 ? problems : "安装模组失败");

@@ -93,7 +93,12 @@ namespace PortMobile
 		// The part of the last frame that was neither ticking nor idle (drawing, interface), smoothed. The frame's work
 		// ends with the interface's repaint; what follows until the next frame's ticks is the wait for the frame rate
 		// limit, which must not count: ticks may use it to catch up.
-		private static float otherMs, lastEnd = -1f, start, drawEnd = -1f;
+		private static float otherMs;
+        private static double inputUntil, lastEnd = -1, start, drawEnd = -1;
+        private static bool interactive;
+        private static bool edgePending;
+        // A down/up pair can arrive in one native poll (no remaining finger).
+        internal static void InputEdge() { edgePending = true; }
 
 		private static int Clamp(int rate)
 		{
@@ -110,7 +115,7 @@ namespace PortMobile
 		}
 
 		/// <summary>What the game multiplies its speed factor with to get the most ticks it runs in one frame (2 in the game's code).</summary>
-		public static float TicksPerFrame => 2f * Mathf.Max(1f, 60f / limit) * (schedule == Ticks ? 4f : 1f);
+		public static float TicksPerFrame => 2f * Mathf.Max(1f, 60f / EffectiveLimit) * (schedule == Ticks ? 4f : 1f);
 
 		/// <summary>Effective frame rate target for ADPF budgeting (clamped to display refresh rate when known, at least 30).</summary>
 		internal static int EffectiveLimit
@@ -130,8 +135,10 @@ namespace PortMobile
 			{
 				switch (schedule)
 				{
-					case Frames: return Mathf.Clamp(1000f / limit - otherMs, 0f, GameTimeCapMs);
-					case Ticks: return TicksTimeCapMs;
+					case Frames: return Mathf.Clamp(1000f / EffectiveLimit - otherMs, 0f, GameTimeCapMs);
+					case Ticks:
+                        // Yield between ticks for input. Never interrupt a tick in progress.
+                        return interactive ? FramePolicy.InteractiveMs(EffectiveLimit, otherMs) : TicksTimeCapMs;
 					default: return GameTimeCapMs;
 				}
 			}
@@ -309,26 +316,27 @@ namespace PortMobile
 
 		public static void BeforeTicks()
 		{
-			start = Time.realtimeSinceStartup;
-			if (lastEnd >= 0f)
-			{
-				float workEnd = drawEnd > lastEnd && drawEnd <= start ? drawEnd : start;
-				float other = Mathf.Max(0f, (workEnd - lastEnd) * 1000f);
-				otherMs = otherMs <= 0f ? other : Mathf.Lerp(otherMs, other, 0.25f);
-			}
-		}
+            start = Time.realtimeSinceStartupAsDouble;
+            bool protect = schedule == Ticks;
+            bool input = protect && (edgePending || Touch.TouchInProgress || Sticks.InUse);
+            edgePending = false;
+            inputUntil = protect ? FramePolicy.InputDeadline(start,inputUntil,input) : 0;
+            interactive = protect && start < inputUntil;
+            otherMs = FramePolicy.DrawCost(start,lastEnd,drawEnd,otherMs);
+        }
 
-		public static void AfterTicks()
-		{
-			lastEnd = Time.realtimeSinceStartup;
-		}
+        public static void AfterTicks()
+        {
+            lastEnd = Time.realtimeSinceStartupAsDouble;
+            RunHistory.Sample(start,lastEnd,interactive && timeCapPatched);
+        }
 
 		/// <summary>Postfix of Root.OnGUI: the repaint is the last work of a frame.</summary>
 		public static void AfterGui()
 		{
 			if (Event.current != null && Event.current.type == EventType.Repaint)
 			{
-				drawEnd = Time.realtimeSinceStartup;
+				drawEnd = Time.realtimeSinceStartupAsDouble;
 			}
 		}
 
@@ -339,34 +347,23 @@ namespace PortMobile
 		public static IEnumerable<CodeInstruction> ScaleTickCaps(IEnumerable<CodeInstruction> instructions)
 		{
 			var list = new List<CodeInstruction>(instructions);
-			bool count = false, time = false;
-			MethodInfo timeGetter = AccessTools.PropertyGetter(typeof(FrameRate), nameof(TimeCapMs));
-			MethodInfo countGetter = AccessTools.PropertyGetter(typeof(FrameRate), nameof(TicksPerFrame));
-			for (int i = 0; i < list.Count; i++)
-			{
-				CodeInstruction instruction = list[i];
-				if (instruction.opcode == OpCodes.Ldc_R4 && instruction.operand is float value && (!count && value == 2f || !time && value > 45.4f && value < 45.5f))
-				{
-					MethodInfo getter;
-					if (value == 2f)
-					{
-						count = true;
-						getter = countGetter;
-					}
-					else
-					{
-						time = true;
-						getter = timeGetter;
-					}
-					var call = new CodeInstruction(OpCodes.Call, getter);
-					call.labels.AddRange(instruction.labels);
-					call.blocks.AddRange(instruction.blocks);
-					list[i] = call;
-				}
-			}
-			countCapPatched = count;
-			timeCapPatched = time;
-			externalTimeCapOwner = !time ? DetectExternalTimeCapOwner(list, timeGetter) : null;
+            int count = FramePolicy.FindCap(list,false), time = FramePolicy.FindCap(list,true);
+            MethodInfo timeGetter = AccessTools.PropertyGetter(typeof(FrameRate), nameof(TimeCapMs));
+            MethodInfo countGetter = AccessTools.PropertyGetter(typeof(FrameRate), nameof(TicksPerFrame));
+            void Replace(int index, MethodInfo method)
+            {
+                if (index < 0) return;
+                var original = list[index];
+                var call = new CodeInstruction(OpCodes.Call,method);
+                call.labels.AddRange(original.labels);
+                call.blocks.AddRange(original.blocks);
+                list[index] = call;
+            }
+            Replace(count,countGetter);
+            Replace(time,timeGetter);
+            countCapPatched = count >= 0;
+            timeCapPatched = time >= 0;
+            externalTimeCapOwner = !timeCapPatched ? DetectExternalTimeCapOwner(list, timeGetter) : null;
 			return list;
 		}
 
@@ -477,8 +474,8 @@ namespace PortMobile
 						: "When the phone cannot keep up, the frame rate limit is kept: a frame runs only the ticks the time left after drawing allows (at least one), and game time runs slower.";
 				case Ticks:
 					return Texts.Chinese
-						? "跟不上时保住游戏速度：一帧跑完该跑的 tick 再画，帧率跟着降（最低六帧左右）。"
-						: "When the phone cannot keep up, the game speed is kept: a frame runs all the ticks that are due before it is drawn, and the frame rate drops (to about six at the least).";
+						? "优先推进游戏。点按或拖动时临时缩短每帧的模拟时间，松手后恢复。"
+						: "Favors simulation speed. Taps and drags briefly shorten the tick budget to keep controls responsive.";
 				default:
 					return Texts.Chinese
 						? "游戏自己的规矩：一帧最多跑速度倍数的两倍个 tick、最多 45 毫秒；跟不上时帧率和游戏速度一起降。"
@@ -547,6 +544,12 @@ namespace PortMobile
 				}
 				Text.Font = GameFont.Small;
 				GUI.color = Color.white;
+                if (Current.ProgramState==ProgramState.Playing && listing.ButtonTextLabeledPct(
+                    Texts.Chinese ? "性能诊断" : "Performance", Texts.Chinese ? "最近采样" : "Recent samples",
+                    0.6f, TextAnchor.MiddleLeft)) {
+                    Find.WindowStack.Add(new Dialog_MessageBox(RunHistory.Overview(Texts.Chinese),null,null,null,null,
+                        Texts.Chinese ? "性能诊断" : "Performance"));
+                }
 				Sched.OptionRow(listing);
 			}
 			catch (Exception e)

@@ -2045,7 +2045,8 @@ final class LauncherUi
         final LauncherBackend.ModDetailInfo detail,
         final Runnable onOpenDir,
         final Runnable onViewAbout,
-        final Runnable onCopyId)
+        final Runnable onCopyId,
+        final Runnable onHistory)
     {
         Palette p = currentPalette(c);
         final Dialog dlg = new Dialog(c);
@@ -2194,6 +2195,11 @@ final class LauncherUi
         btns.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.topMargin = dp(c, 14);
+        if (onHistory != null)
+        {
+            btns.addView(tintedButton(c,p,"历史版本",v->{dlg.dismiss(); onHistory.run();}));
+            btns.addView(hGap(c,8));
+        }
         if (onCopyId != null)
         {
             btns.addView(neutralButton(c, p, "复制 ID", new View.OnClickListener()

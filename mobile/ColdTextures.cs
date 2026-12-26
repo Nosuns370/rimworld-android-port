@@ -50,6 +50,13 @@ namespace PortMobile
 		private static readonly Stopwatch monoClock = Stopwatch.StartNew();
 		private static double lastSampleSec = -10.0;
 		private static double lastScanSec;
+        private static int scanCursor, scanEnd, scanRemaining, sampleFrame=-1, lastReturns;
+        private static double regularAge;
+        private static long regularFrames;
+        private static bool rolling;
+        private static readonly Stopwatch scanWatch = new Stopwatch();
+        private const int PerSlice = 8;
+        private static readonly int[] candidateOffsets = new int[PerSlice];
 
 		// What bringing textures back cost since the last report.
 		private static int broughtBack;
@@ -64,7 +71,9 @@ namespace PortMobile
 
 		private static void ReloadFromSettings()
 		{
-			minutes = Settings.Get("coldTextureMinutes", 10);
+			int next = Settings.Get("coldTextureMinutes", 10);
+            if (minutes != next) rolling = false;
+            minutes = next;
 		}
 
 		public static void Start(Harmony harmony)
@@ -149,8 +158,11 @@ namespace PortMobile
 			{
 				return;
 			}
-			frames++;
-			double nowSec = monoClock.Elapsed.TotalSeconds;
+            int frame = UnityEngine.Time.frameCount;
+            if (frame == sampleFrame) return;
+            sampleFrame = frame;
+            frames++;
+            double nowSec = monoClock.Elapsed.TotalSeconds;
 			if (nowSec - lastSampleSec >= 1.0)
 			{
 				lastSampleSec = nowSec;
@@ -163,13 +175,23 @@ namespace PortMobile
 				{
 				}
 			}
-			if (minutes <= 0 || nowSec - lastScanSec < 10.0)
-			{
-				return;
-			}
-			lastScanSec = nowSec;
-			EvictBySeconds(minutes * 60.0, false, 512, false);
-		}
+            if (minutes <= 0) { rolling = false; return; }
+            if (!rolling) {
+                if (nowSec - lastScanSec < 10.0) return;
+                lastScanSec = nowSec;
+                int returns = broughtBack - lastReturns;
+                lastReturns = broughtBack;
+                // Back off under reload churn. Explicit low-memory trims bypass this policy.
+                regularAge = minutes * 60.0 * (returns >= 48 ? 1.5 : 1.0);
+                try { regularFrames = ComputeOlderThanFrames(regularAge,(long)frameSerial.GetValue(null)); }
+                catch { return; }
+                scanCursor = 0;
+                scanEnd = -1;
+                scanRemaining = 512;
+                rolling = true;
+            }
+            Evict(regularFrames,false,Math.Min(PerSlice,scanRemaining),false,regularAge,true);
+        }
 
 		private static void RecordClockSample(long serial, double sec)
 		{
@@ -299,7 +321,7 @@ namespace PortMobile
 			slowestName = "";
 		}
 
-		private static long Evict(long olderThanFrames, bool neverDrawnToo, int atMost, bool say, double olderThanSeconds)
+		private static long Evict(long olderThanFrames, bool neverDrawnToo, int atMost, bool say, double olderThanSeconds, bool slice = false)
 		{
 			try
 			{
@@ -307,15 +329,24 @@ namespace PortMobile
 				{
 					return 0;
 				}
-				Stopwatch watch = Stopwatch.StartNew();
-				long now = (long)frameSerial.GetValue(null);
+				Stopwatch watch = scanWatch;
+                watch.Restart();
+                long now = (long)frameSerial.GetValue(null);
 				candidates.Clear();
 				gate.Enter();
 				try
 				{
-					for (int i = 0; i < registry.Count; i++)
+					if (slice && scanEnd<0) scanEnd = registry.Count;
+                    int first = slice ? scanCursor : 0;
+                    if (slice) scanEnd = Math.Min(scanEnd,registry.Count);
+                    int end = slice ? Math.Min(scanEnd,first+256) : registry.Count;
+                    for (int i = first; i < end; i++)
 					{
-						if (registry[i] is WeakReference<Texture> weak && weak.TryGetTarget(out Texture texture))
+						if (slice) {
+                            if (candidates.Count>=atMost) break;
+                            scanCursor=i+1;
+                        }
+                        if (registry[i] is WeakReference<Texture> weak && weak.TryGetTarget(out Texture texture))
 						{
 							GpuTextureAllocation gpu = texture.GpuResource;
 							// Game textures only: the atlases are drawn from all the time, and targets and the interface's own cannot be read back.
@@ -324,7 +355,8 @@ namespace PortMobile
 								long used = lastUseFrame(gpu);
 								if (used < 0 ? neverDrawnToo || now >= olderThanFrames : now - used >= olderThanFrames)
 								{
-									candidates.Add(texture);
+                                    if (slice) candidateOffsets[candidates.Count] = i;
+                                    candidates.Add(texture);
 								}
 							}
 						}
@@ -334,15 +366,18 @@ namespace PortMobile
 				{
 					gate.Exit();
 				}
-				int count = 0;
-				long bytes = 0;
-				foreach (Texture texture in candidates)
-				{
-					if (count >= atMost)
-					{
-						break;
-					}
-					GpuTextureAllocation gpu = texture.GpuResource;
+                int count = 0;
+                long bytes = 0;
+                for (int index=0; index<candidates.Count; index++)
+                {
+                    if (count >= atMost || (slice && index>0 && watch.ElapsedTicks >= Stopwatch.Frequency/1000)) {
+                        // Revisit the first unprocessed slot next frame. Do not
+                        // retain the texture or rely on stale last-use data.
+                        if (slice) scanCursor = candidateOffsets[index];
+                        break;
+                    }
+                    Texture texture = candidates[index];
+                    GpuTextureAllocation gpu = texture.GpuResource;
 					long size = gpu != null ? allocatedBytes(gpu) : 0;
 					if (tryEvict(texture))
 					{
@@ -350,7 +385,11 @@ namespace PortMobile
 						bytes += size;
 					}
 				}
-				if (say || count > 0)
+				if (slice) {
+                    scanRemaining -= count;
+                    if (scanCursor >= scanEnd || scanRemaining <= 0) rolling = false;
+                }
+                if (say || (!slice && count > 0))
 				{
 					Console.WriteLine("[mobile] cold textures: " + count + " of " + candidates.Count + " not drawn for " + olderThanSeconds.ToString("0", CultureInfo.InvariantCulture) + " s (" + olderThanFrames + " frames)" + (neverDrawnToo ? " or never" : "") + " let go, " + (bytes >> 20) + " MiB, in "
 						+ watch.Elapsed.TotalMilliseconds.ToString("0.0", CultureInfo.InvariantCulture) + " ms");

@@ -306,7 +306,9 @@ namespace PortHooks
 		/// be rewritten and that the game of the given version may load (not those in the folders of other game versions).
 		/// Throws when it cannot prepare at all.
 		/// </summary>
-		public static string PrepareModFolder(string root, int gameMajor, int gameMinor, out string[] problems)
+        public static bool IsModAssembly(string path) => ModPrep.IsAssemblyFile(path);
+
+        public static string PrepareModFolder(string root, int gameMajor, int gameMinor, out string[] problems)
 		{
 			return ModPrepHost.PrepareForImport(root, new Version(gameMajor, gameMinor), out problems);
 		}

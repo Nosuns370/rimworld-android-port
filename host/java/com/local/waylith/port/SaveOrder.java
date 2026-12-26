@@ -49,7 +49,28 @@ final class SaveOrder extends DefaultHandler {
         return k.endsWith("_steam") ? k.substring(0,k.length()-6) : k;
     }
 
+    static String stamp(File save) throws IOException {
+        if(!save.isFile() || save.length()<=0) throw new IOException("存档不存在或为空");
+        return save.length()+"\t"+save.lastModified();
+    }
+
     static String compare(File save, List<String> active) throws Exception {
+        return read(save).report(active);
+    }
+
+    boolean matches(List<String> active,String build) {
+        if (build.isEmpty() || !build.equals(version.split(" ",2)[0]) || ids.isEmpty() || ids.size()!=active.size()) return false;
+        Set<String> unique=new HashSet<>();
+        for(int i=0;i<ids.size();i++) {
+            String id=key(ids.get(i));
+            if(id.isEmpty() || !unique.add(id) || !id.equals(key(active.get(i)))) return false;
+        }
+        return true;
+    }
+    String gameBuild() { return version.split(" ",2)[0]; }
+    List<String> ids() { return new ArrayList<>(ids); }
+    String describe(List<String> active) throws IOException {return report(active);}
+    static SaveOrder read(File save) throws Exception {
         SaveOrder header = new SaveOrder();
         try (InputStream in = new BufferedInputStream(new FileInputStream(save))) {
             // Reject DTDs before parsing, including external entity declarations.
@@ -63,7 +84,7 @@ final class SaveOrder extends DefaultHandler {
             SAXParserFactory f = SAXParserFactory.newInstance();
             f.setNamespaceAware(false);
             try { f.newSAXParser().parse(in, header); }
-            catch (Done done) { return header.report(active); }
+            catch (Done done) { return header; }
         }
         throw new IOException("Incomplete header");
     }

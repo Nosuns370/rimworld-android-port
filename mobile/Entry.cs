@@ -461,6 +461,7 @@ namespace PortMobile
 					Console.WriteLine("[mobile] texture health: " + AtlasCheck.TextureHealthSummary());
 				}
 				WriteEngineAudit("main-menu");
+                RunHistory.Menu();
 			}
 			frames++;
 			if (menuTimed && !clipboardProbeSeen && frames % 120 == 0)
@@ -540,7 +541,8 @@ namespace PortMobile
 				sb.AppendLine("=== Port17 引擎参数生效自检报告 ===");
 				sb.AppendLine("采样时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | 触发: " + trigger + " | PID: " + Environment.ProcessId + " | 实时 RSS: " + rssMb + " MB");
 				sb.AppendLine();
-				sb.AppendLine("[1] CoreCLR 运行时与 JIT (启动期锁定)");
+				sb.AppendLine("游戏 " + System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory,"Version.txt")).Trim() + " · 预设 " + Settings.Get("selectedPerfProfile","legacy") + " · 帧率预算 " + FrameRate.EffectiveLimit);
+                sb.AppendLine("[1] CoreCLR 运行时与 JIT (启动期锁定)");
 				sb.AppendLine("  DOTNET_TieredPGO           = " + EnvVal("DOTNET_TieredPGO", "CoreCLR 默认开启 (1)"));
 				sb.AppendLine("  DOTNET_TC_QuickJitForLoops = " + EnvVal("DOTNET_TC_QuickJitForLoops", "CoreCLR 默认开启 (1)"));
 				sb.AppendLine("  DOTNET_GCConserveMemory    = " + EnvVal("DOTNET_GCConserveMemory", "host.c 自动(天玑≤10G设7/≤18G设5, 骁龙≤8G设7/其余0)"));

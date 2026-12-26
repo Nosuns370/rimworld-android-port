@@ -222,6 +222,17 @@ final class LauncherTaskManager
      * Enqueues a background task unless a task with the same key is already running.
      * Returns the TaskItem, or null if deduplicated.
      */
+    private static android.content.Context storage;
+    static void initStorage(android.content.Context c) { storage=c.getApplicationContext(); }
+    private static boolean writesGameFiles(String key) {
+        if (key==null) return false;
+        switch(key) {
+            case "mod_zip_import": case "mod_tree_import": case "restore_mod_zip":
+            case "tex_repair": case "tex_compress": case "tex_restore": case "save_import": return true;
+            default: return false;
+        }
+    }
+
     static synchronized TaskItem startTask(
         String key,
         String title,
@@ -236,6 +247,8 @@ final class LauncherTaskManager
         {
             return null;
         }
+        final boolean guarded=writesGameFiles(key);
+        exclusiveGameCore |= guarded;
         if (exclusiveGameCore && hasExclusiveGameCoreTask())
         {
             return null;
@@ -254,7 +267,9 @@ final class LauncherTaskManager
             {
                 try
                 {
-                    if (body != null) body.run(item);
+                    if (guarded) {
+                        try (GameFiles guard=new GameFiles(storage)) {if(body!=null) body.run(item);}
+                    } else if (body!=null) body.run(item);
                     if (item.isRunning())
                     {
                         if (item.isCancelled()) item.cancelled("已中止");

@@ -66,7 +66,25 @@ public final class MainActivity extends NativeActivity
     @Override
     protected void onCreate(Bundle savedInstanceState)
     {
+        String blocked=null;
+        try {
+            gameFiles = new GameFiles(this);
+            LaunchProfile.consume(this,getIntent()==null?null:getIntent().getStringExtra("save_ticket"));
+            if (new File(getExternalFilesDir(null),"versions/.switch-pending").exists())
+                throw new java.io.IOException("请先打开启动器恢复版本");
+            File reg = new File(getExternalFilesDir(null),"versions/registry.json");
+            String slot="";
+            try {slot=new org.json.JSONObject(LauncherBackend.readUtf8(reg)).optString("activeId","");}
+            catch (Exception ignored) {}
+            LauncherBackend.writeUtf8Atomic(new File(getExternalFilesDir(null),"launcher/active-slot.txt"),slot);
+            launchAllowed=true;
+        } catch (java.io.IOException e) { blocked=e.getMessage(); }
         super.onCreate(savedInstanceState);
+        if (!launchAllowed) {
+            android.widget.Toast.makeText(this,blocked,android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         WindowManager.LayoutParams attributes = getWindow().getAttributes();
         if (Build.VERSION.SDK_INT >= 30)
         {
@@ -299,26 +317,29 @@ public final class MainActivity extends NativeActivity
     private boolean resumed, focusLossTrailed;
     private long lastTrimSignalMs;
 
+    private GameFiles gameFiles;
+    private volatile boolean launchAllowed;
+    private int lastTrimSeverity;
     private void writeMemTrimSignal(String cmd)
     {
         try
         {
             long now = android.os.SystemClock.uptimeMillis();
-            if (cmd.startsWith("trim ") && now - lastTrimSignalMs < 3000L)
+            int severity=cmd.startsWith("trim ")?Integer.parseInt(cmd.substring(5)):0;
+            if (severity>0 && now - lastTrimSignalMs < 3000L && severity<=lastTrimSeverity)
             {
                 return;
-            }
-            if (cmd.startsWith("trim "))
-            {
-                lastTrimSignalMs = now;
             }
             File gameDir = new File(getExternalFilesDir(null), "game");
             if (!gameDir.isDirectory())
             {
                 return;
             }
-            File tmp = new File(gameDir, ".memtrim_req.tmp");
-            File dst = new File(gameDir, ".memtrim_req");
+            // A stop and a trim often arrive together. Each must survive until
+            // the managed main thread polls, including when rendering is suspended.
+            String signal = severity > 0 ? ".memtrim_req" : ".background_req";
+            File tmp = new File(gameDir, signal + ".tmp");
+            File dst = new File(gameDir, signal);
             FileOutputStream fos = new FileOutputStream(tmp);
             try
             {
@@ -328,7 +349,12 @@ public final class MainActivity extends NativeActivity
             {
                 fos.close();
             }
-            tmp.renameTo(dst);
+            if (!tmp.renameTo(dst)) {
+                android.util.Log.w("port17","could not publish "+signal);
+            } else if (severity > 0) {
+                lastTrimSignalMs = now;
+                lastTrimSeverity = severity;
+            }
         }
         catch (Throwable ignored)
         {
@@ -337,6 +363,12 @@ public final class MainActivity extends NativeActivity
 
     // In the trail (logs/import.txt, in the zip of "导出日志"): when the app was away, and when the system wanted memory
     // back, to read a report against (the game's own record, logs/record.txt, shows the gap in its frames).
+    @Override protected void onStop()
+    {
+        if (!isChangingConfigurations() && !isFinishing() && gameFiles!=null) writeMemTrimSignal("bg 1");
+        super.onStop();
+    }
+
     @Override
     protected void onPause()
     {
@@ -575,7 +607,7 @@ public final class MainActivity extends NativeActivity
     {
         super.onTrimMemory(level);
         Diagnostics.trail(this, "the system asks for memory back (level " + level + ")");
-        if (level >= TRIM_MEMORY_RUNNING_MODERATE)
+        if (level != TRIM_MEMORY_UI_HIDDEN && level >= TRIM_MEMORY_RUNNING_MODERATE)
         {
             writeMemTrimSignal("trim " + level);
         }
@@ -1380,6 +1412,7 @@ public final class MainActivity extends NativeActivity
             LauncherBackend.clearGameProcessAlive(this);
         }
         super.onDestroy();
+        if (gameFiles!=null) gameFiles.close();
     }
 
     /** Ends the import: the setup process if one runs, then this process (announced, so it is not reported as a crash). */
@@ -1504,6 +1537,7 @@ public final class MainActivity extends NativeActivity
 
     public boolean prepareGame()
     {
+        if (!launchAllowed) return false;
         File ext = getExternalFilesDir(null);
         String[] kept = new File(ext, "setup/original").list();
         // "重新导入游戏" (ReimportActivity) put game/port-setup.txt aside: asked for a copy even though one was imported.

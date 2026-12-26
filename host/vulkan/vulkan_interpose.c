@@ -27,6 +27,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -564,7 +565,7 @@ typedef struct
 
 static pthread_mutex_t g_pipelineCacheLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_rwlock_t g_pipelineCacheRwLock = PTHREAD_RWLOCK_INITIALIZER;
-static int g_pipelineCacheEnabled = 0;
+static _Atomic int g_pipelineCacheEnabled = 0;
 static VkPipelineCache g_pipelineCache = VK_NULL_HANDLE;
 static PFN_vkCreatePipelineCache real_CreatePipelineCache;
 static PFN_vkDestroyPipelineCache real_DestroyPipelineCache;
@@ -572,8 +573,20 @@ static PFN_vkGetPipelineCacheData real_GetPipelineCacheData;
 static PFN_vkMergePipelineCaches real_MergePipelineCaches;
 static char g_pipelineCachePath[1100];
 static PipelineCacheFileHeader g_pipelineCacheHeader;
-static int g_pipelineCacheDirty = 0;
-static uint64_t g_pipelineCacheDirtySinceMs = 0;
+static _Atomic int g_pipelineCacheDirty = 0;
+static _Atomic uint64_t g_pipelineCacheDirtySinceMs = 0;
+
+static _Atomic uint64_t g_lastPipelineSnapshotMs = 0;
+
+// Even with a background writer, vkGetPipelineCacheData runs on present.
+// Keep the first quiet window, then coalesce bursts. Device shutdown always drains.
+static int pc_snapshot_due(int force, uint64_t now, uint64_t dirty, uint64_t last)
+{
+    if (force) return 1;
+    if (!now) return 0;
+    if (dirty && now >= dirty && now - dirty < 3000ULL) return 0;
+    return !last || now < last || now - last >= 15000ULL;
+}
 
 static uint64_t pc_monotonic_ms(void)
 {
@@ -689,6 +702,7 @@ static void pipeline_cache_init(VkDevice device, const VkPhysicalDevicePropertie
     g_pipelineCacheHeader.deviceID = props->deviceID;
     g_pipelineCacheHeader.driverVersion = props->driverVersion;
     memcpy(g_pipelineCacheHeader.uuid, props->pipelineCacheUUID, VK_UUID_SIZE);
+    g_lastPipelineSnapshotMs = 0;
     g_pipelineCacheDirty = 0;
     pthread_mutex_unlock(&g_pipelineCacheLock);
     pthread_rwlock_unlock(&g_pipelineCacheRwLock);
@@ -697,7 +711,58 @@ static void pipeline_cache_init(VkDevice device, const VkPhysicalDevicePropertie
          initialSize > 0 ? "restored" : "initialized empty", initialSize);
 }
 
-static void pipeline_cache_flush(int force)
+// Only immutable bytes cross the thread boundary. No Vulkan handles on the I/O thread.
+typedef struct {
+    PipelineCacheFileHeader header;
+    char path[1100];
+    void* data;
+    uint64_t snapshotMs;
+    int forced;
+} PipelineWrite;
+static pthread_mutex_t g_pipelineIo = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_pipelineWriter;
+static int g_writerStarted;
+static _Atomic int g_writerBusy;
+
+static void* pipeline_write(void* arg)
+{
+    PipelineWrite* job = arg;
+    const uint64_t start = pc_monotonic_ms();
+    char tmp[1120];
+    snprintf(tmp, sizeof tmp, "%s.tmp", job->path);
+    FILE* f = fopen(tmp, "wb");
+    int ok = 0;
+    if (f) {
+        ok = fwrite(&job->header, sizeof job->header, 1, f) == 1
+          && fwrite(job->data, 1, job->header.dataSize, f) == job->header.dataSize;
+        if (fclose(f) != 0) ok = 0;
+        if (ok) ok = rename(tmp, job->path) == 0;
+        if (!ok) remove(tmp);
+    }
+    if (!ok) {
+        g_pipelineCacheDirtySinceMs = pc_monotonic_ms();
+        g_pipelineCacheDirty = 1;
+    }
+    // Distinguish driver work on present from file I/O on the writer.
+    const uint64_t end = pc_monotonic_ms();
+    const uint64_t ioMs = end >= start ? end - start : 0;
+    const char* status = ok ? "saved" : "write failed";
+    const char* mode = job->forced ? "flush" : "async";
+    if (!ok || job->snapshotMs >= 8 || ioMs >= 50) {
+        LOGK("vulkan: VkPipelineCache %s (%zu bytes, %s) snapshot=%llums write=%llums",
+             status, (size_t)job->header.dataSize, mode, (unsigned long long)job->snapshotMs, (unsigned long long)ioMs);
+    } else {
+        LOGI("vulkan: VkPipelineCache %s (%zu bytes, %s) snapshot=%llums write=%llums",
+             status, (size_t)job->header.dataSize, mode, (unsigned long long)job->snapshotMs, (unsigned long long)ioMs);
+    }
+    free(job->data);
+    free(job);
+    g_writerBusy = 0;
+    return NULL;
+}
+
+// Caller owns g_pipelineIo. On present never queue behind a pipeline builder.
+static void pipeline_snapshot(int force)
 {
     if (!g_pipelineCacheEnabled) return;
 
@@ -706,7 +771,8 @@ static void pipeline_cache_flush(int force)
     PipelineCacheFileHeader hdr;
     char path[1100] = "";
 
-    pthread_rwlock_wrlock(&g_pipelineCacheRwLock);
+    if (force) pthread_rwlock_wrlock(&g_pipelineCacheRwLock);
+    else if (pthread_rwlock_trywrlock(&g_pipelineCacheRwLock) != 0) return;
     pthread_mutex_lock(&g_pipelineCacheLock);
     if (!g_pipelineCacheDirty || !g_device || g_pipelineCache == VK_NULL_HANDLE || !real_GetPipelineCacheData || !g_pipelineCachePath[0])
     {
@@ -715,7 +781,7 @@ static void pipeline_cache_flush(int force)
         return;
     }
     uint64_t nowMs = pc_monotonic_ms();
-    if (!force && nowMs > 0 && g_pipelineCacheDirtySinceMs > 0 && (nowMs - g_pipelineCacheDirtySinceMs) < 3000ULL)
+    if (!pc_snapshot_due(force, nowMs, g_pipelineCacheDirtySinceMs, g_lastPipelineSnapshotMs))
     {
         pthread_mutex_unlock(&g_pipelineCacheLock);
         pthread_rwlock_unlock(&g_pipelineCacheRwLock);
@@ -727,7 +793,7 @@ static void pipeline_cache_flush(int force)
         if (data)
         {
             VkResult gr = real_GetPipelineCacheData(g_device, g_pipelineCache, &size, data);
-            if (gr != VK_SUCCESS && gr != VK_INCOMPLETE)
+            if (gr != VK_SUCCESS)
             {
                 free(data);
                 data = NULL;
@@ -735,40 +801,54 @@ static void pipeline_cache_flush(int force)
             }
         }
     }
-    g_pipelineCacheDirty = 0;
+    const uint64_t snapshotEnd = pc_monotonic_ms();
+    if (data && size) {
+        g_lastPipelineSnapshotMs = snapshotEnd;
+        g_pipelineCacheDirty = 0;
+    }
+    else g_pipelineCacheDirtySinceMs = snapshotEnd;
     hdr = g_pipelineCacheHeader;
     snprintf(path, sizeof path, "%s", g_pipelineCachePath);
     pthread_mutex_unlock(&g_pipelineCacheLock);
     pthread_rwlock_unlock(&g_pipelineCacheRwLock);
-
-    if (!data || size == 0)
-    {
-        free(data);
-        return;
-    }
-
-    hdr.dataSize = (uint64_t)size;
-    char tmpPath[1120];
-    snprintf(tmpPath, sizeof tmpPath, "%s.tmp", path);
-    FILE* f = fopen(tmpPath, "wb");
-    int ok = 0;
-    if (f)
-    {
-        if (fwrite(&hdr, sizeof hdr, 1, f) == 1 && fwrite(data, 1, size, f) == size)
-        {
-            ok = 1;
+    if (!data || !size) { free(data); return; }
+    PipelineWrite* job = malloc(sizeof *job);
+    if (job) {
+        job->snapshotMs = snapshotEnd >= nowMs ? snapshotEnd - nowMs : 0;
+        job->forced = force;
+        job->header = hdr;
+        job->header.dataSize = size;
+        job->data = data;
+        snprintf(job->path, sizeof job->path, "%s", path);
+        g_writerBusy = 1;
+        if (force) { pipeline_write(job); return; }
+        if (pthread_create(&g_pipelineWriter, NULL, pipeline_write, job) == 0) {
+            g_writerStarted = 1;
+            return;
         }
-        if (fclose(f) != 0) ok = 0;
-        if (ok && rename(tmpPath, path) == 0)
-        {
-            LOGI("vulkan: saved VkPipelineCache (%zu bytes)", size);
-        }
-        else
-        {
-            remove(tmpPath);
-        }
+        g_writerBusy = 0;
+        free(job);
     }
     free(data);
+    g_pipelineCacheDirtySinceMs = pc_monotonic_ms();
+    g_pipelineCacheDirty = 1;
+}
+
+static void pipeline_cache_flush(int force)
+{
+    if (!force) {
+        if (!g_pipelineCacheEnabled || !g_pipelineCacheDirty || g_writerBusy) return;
+        uint64_t since = g_pipelineCacheDirtySinceMs, now = pc_monotonic_ms();
+        if (!pc_snapshot_due(0, now, since, g_lastPipelineSnapshotMs)) return;
+        if (pthread_mutex_trylock(&g_pipelineIo) != 0) return;
+        if (g_writerBusy) { pthread_mutex_unlock(&g_pipelineIo); return; }
+    } else pthread_mutex_lock(&g_pipelineIo);
+    if (g_writerStarted) {
+        pthread_join(g_pipelineWriter, NULL);
+        g_writerStarted = 0;
+    }
+    pipeline_snapshot(force);
+    pthread_mutex_unlock(&g_pipelineIo);
 }
 
 static VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks* alloc)
