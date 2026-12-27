@@ -12,7 +12,7 @@ namespace PortHooks
 	/// file manager: what another app writes there belongs to that app (a tester, 2026-10-22: a Harmony folder, and the
 	/// game stayed on a black screen). The game's listing of the folders comes here instead (patch/Patch.cs rewrites the
 	/// call in RebuildModList): a mod folder with one of those files unreadable is left out, logged, and kept in
-	/// <see cref="LeftOut"/> for PortMobile, which tells the player at the main menu. The game's own Data is listed as it is.
+	/// <see cref="LeftOut"/> for PortMobile, which tells the player at the main menu. A nested Data wrapper without metadata is not an expansion.
 	/// </summary>
 	public static class ModFolders
 	{
@@ -37,7 +37,14 @@ namespace PortHooks
 			DirectoryInfo[] all = parent.GetDirectories();
 			if (string.Equals(parent.Name, "Data", StringComparison.OrdinalIgnoreCase))
 			{
-				return all;
+				// A second Data directory from a merged import otherwise receives
+				// a generated package ID and is auto-enabled as a new expansion.
+				return Array.FindAll(all, folder =>
+					!folder.Name.Equals("Data", StringComparison.OrdinalIgnoreCase)
+					|| File.Exists(Path.Combine(folder.FullName, "About", "About.xml"))
+					|| File.Exists(Path.Combine(folder.FullName, "about", "About.xml"))
+					|| File.Exists(Path.Combine(folder.FullName, "About", "about.xml"))
+					|| File.Exists(Path.Combine(folder.FullName, "about", "about.xml")));
 			}
 			var readable = new List<DirectoryInfo>(all.Length);
 			foreach (DirectoryInfo folder in all)
