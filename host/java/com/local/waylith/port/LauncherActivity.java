@@ -45,6 +45,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.local.waylith.port.LauncherHistory.Page;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -90,6 +91,7 @@ public final class LauncherActivity extends Activity
     private static final int REQ_EXPORT_RML       = 4107;
     private static final int REQ_LAUNCHER_FOLDER = 4108;
     private static final int REQ_PICK_WALLPAPER  = 4109;
+    private static final int REQ_MOD_SOURCE      = 4110;
 
     // 目录管理 → 启动器: the other copies of the launcher found by the last scan, and the folders to scan.
     private static List<LauncherScan.Copy> lastLauncherScan = new ArrayList<LauncherScan.Copy>();
@@ -547,6 +549,7 @@ public final class LauncherActivity extends Activity
     private String compactModsPane = "active"; // "active" | "inactive"
     private String compactWsPane = "discover";
     private WorkshopBrowser wsBrowser;
+    private final ModUpdateController modUpdates = new ModUpdateController(this, statsWorker);
     private final WorkshopBrowser.Discovery wsDiscovery = new WorkshopBrowser.Discovery();
     private static final String[] WS_PANES = {"discover","subscriptions","queue","updates","account"};
     private final TextView[] wsTabs = new TextView[WS_PANES.length];
@@ -9075,6 +9078,34 @@ public final class LauncherActivity extends Activity
         }
     }
 
+    private void openModSources()
+    {
+        openModSources(null,null,false,null);
+    }
+
+    private String sourceReturn, refreshDetail;
+    void openModSources(LauncherBackend.ModInspectItem mod,List<ModWorkshop.Target> targets,
+        boolean missing,JSONObject binding)
+    {
+        Intent page = new Intent(this, ModSourceActivity.class);
+        page.putExtra("proxy", getEffectiveWorkshopProxy());
+        sourceReturn=mod==null ? null : mod.absPath;
+        if (targets!=null) {
+            ArrayList<String> ids=new ArrayList<>(),labels=new ArrayList<>();
+            for (ModWorkshop.Target t:targets) { ids.add(t.pkg); labels.add(t.label()); }
+            page.putStringArrayListExtra("packages",ids).putStringArrayListExtra("labels",labels);
+            page.putExtra("missing",missing);
+            if (!missing && binding!=null) {
+                page.putExtra("folder",new File(mod.absPath).getName());
+                if ("source".equals(binding.optString("kind"))) {
+                    page.putExtra("catalog",binding.optString("listId"));
+                    page.putExtra("entry",binding.optString("name"));
+                }
+            }
+        }
+        startActivityForResult(page, REQ_MOD_SOURCE);
+    }
+
     private void renderModToolsDrawerSection(LauncherBackend.GameVersionInfo activeVer, SimpleDateFormat sdf)
     {
         LinearLayout leftCard = LauncherUi.groupCard(this, pal);
@@ -9106,6 +9137,11 @@ public final class LauncherActivity extends Activity
             @Override public void onClick(View v) { promptExportRml(draftActiveOrder, null); }
         }));
         leftCard.addView(cardHeader("01 // MODPACKS & IMPORT", "导入与排序方案", importActs));
+        leftCard.addView(LauncherUi.fullDivider(this, pal));
+        LinearLayout sources = LauncherUi.settingRow(this,pal,"外部模组源","导入列表，安装和更新 Git / ZIP 模组",
+            LauncherUi.tintedButton(this,pal,"打开",v -> openModSources()));
+        sources.setOnClickListener(v -> openModSources());
+        leftCard.addView(sources);
         leftCard.addView(LauncherUi.fullDivider(this, pal));
 
         List<LauncherBackend.ModpackInfo> packs = LauncherBackend.listModpacks(this);
@@ -10491,6 +10527,15 @@ public final class LauncherActivity extends Activity
     protected void onActivityResult(int requestCode, int resultCode, Intent data)
     {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MOD_SOURCE) {
+            refreshDetail=sourceReturn;
+            sourceReturn=null;
+            if (resultCode == RESULT_OK) {
+                invalidateAndRefreshModsAfterImport(false);
+                refreshLocalWorkshopDirsAsync();
+            } else restoreSourceDetail();
+            return;
+        }
         if (resultCode != RESULT_OK || data == null) return;
 
         if (requestCode == REQ_PICK_WALLPAPER && data.getData() != null)
@@ -11279,6 +11324,11 @@ public final class LauncherActivity extends Activity
             if (i > 0) lp.leftMargin = LauncherUi.dp(this,4);
             wsCompactSwitchRow.addView(tab,lp);
         }
+        TextView sources = LauncherUi.text(this,"模组源",12f,pal.accent,true);
+        sources.setGravity(Gravity.CENTER);
+        sources.setSingleLine(true);
+        sources.setOnClickListener(v -> openModSources());
+        wsCompactSwitchRow.addView(sources,new LinearLayout.LayoutParams(0,LauncherUi.dp(this,isShortHeight() ? 32 : 39),1.2f));
         workshopViewportContainer.addView(wsCompactSwitchRow);
         workshopViewportContainer.addView(LauncherUi.vGap(this,isShortHeight() ? 4 : 8));
         wsBrowser = new WorkshopBrowser(this,pal,isShortHeight(),wsDiscovery);
@@ -18951,6 +19001,7 @@ public final class LauncherActivity extends Activity
     {
         if (targets.isEmpty() || targets.get(0).query().isEmpty()) { toast("没有可搜索的模组信息"); return; }
         wsDiscovery.beginModSearch(targets, dependencies);
+        wsDiscovery.bindingPath=dependencies ? null : detail;
         openPage(new Page(TAB_WORKSHOP, "discover", null), detail);
     }
 
@@ -18967,17 +19018,53 @@ public final class LauncherActivity extends Activity
         wsDiscovery.clearModSearch();
     }
 
+    void openWorkshopForMod(String section, String path) {
+        openPage(new Page(TAB_WORKSHOP, section, null), path);
+    }
+
+    void onModBindingChanged(LauncherBackend.ModInspectItem m, Dialog dialog, boolean local) {
+        if (isFinishing() || isDestroyed()) return;
+        refreshLocalWorkshopDirsAsync();
+        toast(local ? "已改为本地管理" : "已绑定，尚未替换本地文件");
+        if (!dialog.isShowing()) return;
+        dialog.dismiss();
+        if (activeTab==TAB_WORKSHOP) onBackPressed();
+        else showModDetailDialog(m);
+    }
+
+    void chooseWorkshopItem(String path,String id,String title,Dialog detail) {
+        if (modInspectCache!=null) for (LauncherBackend.ModInspectItem m:modInspectCache)
+            if (path.equals(m.absPath)) { modUpdates.confirmBinding(m,id,title,detail); return; }
+        toast("本地列表已变化，请重新打开模组详情");
+    }
+
+    private void restoreSourceDetail() {
+        if (refreshDetail==null || modInspectCache==null) return;
+        String path=refreshDetail;
+        refreshDetail=null;
+        if (isFinishing() || isDestroyed()) return;
+        for (LauncherBackend.ModInspectItem m:modInspectCache)
+            if (path.equals(m.absPath)) { showModDetailDialog(m); break; }
+    }
+
     private void showModDetailDialog(final LauncherBackend.ModInspectItem m)
     {
         final File modDir = new File(m.absPath);
         final java.util.Map<String, LauncherBackend.ModInspectItem> local = LauncherBackend.buildModLookupMap(modInspectCache);
         final LauncherBackend.ModDetailInfo detail = LauncherBackend.readModDetail(m, local, draftActiveOrder);
         final ModWorkshop.Target localTarget = ModWorkshop.mod(m);
-        final ModWorkshop.Target target = localTarget;
+        boolean writable=localTarget!=null && !localTarget.pkg.isEmpty() && LauncherBackend.modsDir(this).equals(modDir.getParentFile());
+        final JSONObject binding=writable ? ModBinding.read(modDir) : null;
+        final ModWorkshop.Target target = writable && "steam".equals(binding.optString("kind")) ?
+            new ModWorkshop.Target(m.packageId,m.name,binding.optString("steamId")) : localTarget;
         final List<ModWorkshop.Target> missing = ModWorkshop.missingForMod(m, local);
         LauncherUi.showModInspectorSheet(this, m, detail,
             target == null ? null : () -> searchFromMods(java.util.Collections.singletonList(target), false, m.absPath),
             missing.size(), () -> searchFromMods(missing, true, m.absPath),
+            target==null ? null : () -> openModSources(m,java.util.Collections.singletonList(target),false,binding),
+            () -> openModSources(m,missing,true,null),
+            writable ? ModBinding.label(binding) : "",
+            writable ? inspector -> modUpdates.show(pal,m,target,binding,inspector) : null,
             () -> openPage(new Page(TAB_FILES, "browse", modDir), m.absPath),
             new Runnable()
             {
@@ -19643,6 +19730,7 @@ public final class LauncherActivity extends Activity
     private void applyModInspectCache(List<LauncherBackend.ModInspectItem> list, String knownLiveFp)
     {
         modInspectCache = list;
+        restoreSourceDetail();
         lastModDirsFingerprint = (knownLiveFp != null && !knownLiveFp.isEmpty())
             ? knownLiveFp : LauncherBackend.computeModDirsFingerprint(this);
         modFolderNameMap.clear();

@@ -2046,6 +2046,10 @@ final class LauncherUi
         final Runnable onWorkshop,
         final int missingCount,
         final Runnable onMissing,
+        final Runnable onSource,
+        final Runnable onSourceMissing,
+        final String binding,
+        final java.util.function.Consumer<Dialog> manageBinding,
         final Runnable onOpenDir,
         final Runnable onViewAbout,
         final Runnable onCopyId,
@@ -2152,6 +2156,16 @@ final class LauncherUi
         }
         badgeScroll.addView(badges);
         body.addView(badgeScroll);
+        if (manageBinding!=null) {
+            TextView link=text(c,"更新来源    "+binding+"   ›",13,p.accent,true);
+            link.setBackground(roundRect(c,p.accentTint,0,10));
+            link.setPadding(dp(c,12),dp(c,10),dp(c,12),dp(c,10));
+            link.setOnClickListener(v -> manageBinding.accept(dlg));
+            body.addView(link,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+            body.addView(vGap(c,8));
+        }
+
+        // 3. Structured Metadata & Dependencies Scroll Area
         StringBuilder sb = new StringBuilder();
         sb.append("PackageId：").append(mod.packageId != null && !mod.packageId.isEmpty() ? mod.packageId : "未声明").append('\n');
         sb.append("目录名称：").append(mod.folderName).append('\n');
@@ -2190,20 +2204,26 @@ final class LauncherUi
         body.addView(metaTv);
         if (onWorkshop != null || missingCount > 0)
         {
-            LinearLayout actions=row(c);
-            actions.setPadding(0,dp(c,9),0,0);
-            if (onWorkshop!=null) actions.addView(tintedButton(c,p,"工坊搜索",
-                v->{ dlg.dismiss(); onWorkshop.run(); }),new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
-            if (missingCount>0) {
-                if (onWorkshop!=null) actions.addView(hGap(c,6));
-                TextView search=primaryButton(c,p,"工坊搜前置 "+missingCount,
-                    v->{ dlg.dismiss(); onMissing.run(); });
-                search.setTextSize(13);
-                actions.addView(search,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1.3f));
+            for (int i=0;i<2;i++) {
+                boolean steam=i==0;
+                Runnable find=steam ? onWorkshop : onSource;
+                Runnable missing=steam ? onMissing : onSourceMissing;
+                LinearLayout actions=row(c);
+                actions.setPadding(0,dp(c,i==0 ? 9 : 5),0,0);
+                if (find!=null) actions.addView(tintedButton(c,p,steam ? "工坊搜索" : "模组源搜索",
+                    v->{ dlg.dismiss(); find.run(); }),new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
+                if (missingCount>0) {
+                    if (find!=null) actions.addView(hGap(c,6));
+                    TextView search=primaryButton(c,p,(steam ? "工坊" : "模组源")+"搜前置 "+missingCount,
+                        v->{ dlg.dismiss(); missing.run(); });
+                    search.setTextSize(13);
+                    actions.addView(search,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1.3f));
+                }
+                sheet.addView(actions);
             }
-            sheet.addView(actions);
         }
 
+        // 4. Footer Actions
         LinearLayout btns = row(c);
         btns.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);

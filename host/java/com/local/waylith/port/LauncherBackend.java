@@ -10820,6 +10820,11 @@ final class LauncherBackend
         {
             if (!sub.isDirectory()) continue;
             String name = sub.getName();
+            if (new File(sub,ModBinding.CHOICE).exists() || new File(sub,ModBinding.SOURCE).exists()) {
+                JSONObject binding=ModBinding.read(sub);
+                if ("steam".equals(binding.optString("kind"))) map.put(binding.optString("steamId"),sub);
+                continue;
+            }
             if (WS_DIGITS_RE.matcher(name).matches() && !map.containsKey(name))
             {
                 map.put(name, sub);

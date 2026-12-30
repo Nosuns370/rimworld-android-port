@@ -80,6 +80,13 @@
             </intent-filter>
         </activity>
         <activity
+            android:name="com.local.waylith.port.ModSourceActivity"
+            android:exported="false"
+            android:process=":launcher"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|keyboard|screenLayout|uiMode|density|fontScale|navigation|touchscreen|layoutDirection|colorMode|locale|mcc|mnc" />
+        <activity
             android:name="com.local.waylith.port.GameAreaActivity"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:process=":launcher"

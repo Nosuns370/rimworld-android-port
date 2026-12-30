@@ -60,6 +60,7 @@ final class WorkshopBrowser {
         final ArrayDeque<Entry> loginPath = new ArrayDeque<>();
         List<ModWorkshop.Target> targets = Collections.emptyList();
         boolean pending, dependencies;
+        String bindingPath;
         int targetIndex;
 
         void beginModSearch(List<ModWorkshop.Target> searches, boolean missing) {
@@ -70,6 +71,7 @@ final class WorkshopBrowser {
         }
 
         void clearModSearch() {
+            bindingPath = null;
             targets = Collections.emptyList();
             pending = false;
         }
@@ -726,6 +728,11 @@ final class WorkshopBrowser {
         sheet.addView(fullDivider(a,p));
         LinearLayout buttons = row(a);
         buttons.setPadding(d(10),d(10),d(10),d(10));
+        String localPath=discovery.bindingPath;
+        if (localPath!=null && "discover".equals(mode) && !item.collection && parents.isEmpty()) {
+            buttons.addView(pill("绑定更新来源",v->a.chooseWorkshopItem(localPath,item.id,item.title,dlg)));
+            buttons.addView(hGap(a,5));
+        }
         if (online && canAdd(item)) {
             buttons.addView(pill(item.collection ? "加入合集内容" : "加入队列",v -> {
                 if (enqueue(Collections.singleton(item.id),false)) dlg.dismiss();
