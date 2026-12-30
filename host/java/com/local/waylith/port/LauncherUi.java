@@ -1229,7 +1229,7 @@ final class LauncherUi
     static Palette currentPalette(Context c)
     {
         android.content.SharedPreferences sp = c.getSharedPreferences("port17_launcher", Context.MODE_PRIVATE);
-        boolean dark = sp.getBoolean("dark_theme", false);
+        boolean dark = ThemeMode.read(sp);
         String style = sp.getString("ui_style", "default");
         return new Palette(dark, style);
     }

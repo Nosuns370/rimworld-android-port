@@ -967,7 +967,7 @@ public final class LauncherActivity extends Activity
 
     private void toggleAppearance(boolean dark)
     {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("dark_theme", dark).apply();
+        ThemeMode.save(getSharedPreferences(PREFS, MODE_PRIVATE),pal.uiStyle,dark);
         pal = LauncherUi.currentPalette(this);
         applySystemBarColors();
         buildRootView();
@@ -1228,7 +1228,7 @@ public final class LauncherActivity extends Activity
     private void toggleUiStyle(String style)
     {
         String clean = normalizeUiStyle(style);
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("ui_style", clean).apply();
+        ThemeMode.select(getSharedPreferences(PREFS, MODE_PRIVATE),clean);
         pal = LauncherUi.currentPalette(this);
         applySystemBarColors();
         buildRootView();
