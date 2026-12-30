@@ -44,6 +44,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.local.waylith.port.LauncherHistory.Page;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -115,6 +117,8 @@ public final class LauncherActivity extends Activity
 
     private LauncherUi.Palette pal;
     private int activeTab = TAB_HOME;
+    private final LauncherHistory history = new LauncherHistory();
+    private int restoreFilePosition = -1;
     private LauncherBackend.DashboardStats stats;
     private static LauncherBackend.TextureScanResult lastTexScan;
     private static LauncherBackend.TextureBackupAudit lastTexBackupAudit;
@@ -1301,7 +1305,16 @@ public final class LauncherActivity extends Activity
         });
     }
 
+    // Keep in-tab navigation when switching via the dock, without stacking dock taps.
     private void switchTab(int idx)
+    {
+        if (idx == activeTab) return;
+        history.pause(currentPage());
+        displayTab(idx);
+        history.resume(currentPage());
+    }
+
+    private void displayTab(int idx)
     {
         if (activeTab != idx)
         {
@@ -1430,7 +1443,13 @@ public final class LauncherActivity extends Activity
             {
                 if (!perfProfileEnsured)
                 {
-                    LauncherBackend.ensureInitialPerfProfileForDevice(appCtx, previous != null ? previous.totalRamMb : 0L);
+                    try {
+                        LauncherBackend.ensureInitialPerfProfileForDevice(appCtx, previous != null ? previous.totalRamMb : 0L);
+                    } catch (IllegalStateException e) {
+                        // A read-only game folder must not prevent opening the file manager.
+                        android.util.Log.w("RimeGua", "Initial profile not saved", e);
+                        runOnUiThread(() -> toast("无法保存性能配置，请检查游戏目录的写入权限与剩余空间"));
+                    }
                     perfProfileEnsured = true;
                 }
                 LauncherBackend.DashboardStats result = null;
@@ -1739,7 +1758,7 @@ public final class LauncherActivity extends Activity
             headerVersionPill.setPadding(LauncherUi.dp(this, 7), LauncherUi.dp(this, 3), LauncherUi.dp(this, 7), LauncherUi.dp(this, 3));
         }
         headerVersionPill.setClickable(true);
-        headerVersionPill.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { switchTab(TAB_VER); } });
+        headerVersionPill.setOnClickListener(v -> openPage(TAB_VER, ""));
         LauncherUi.attachPressMotion(headerVersionPill);
         titleLine.addView(headerVersionPill);
         titleCol.addView(titleLine);
@@ -3002,7 +3021,7 @@ public final class LauncherActivity extends Activity
         if (!LauncherBackend.recoverVersionSwitch(this)) { toast("版本尚未恢复，暂时无法启动"); return; }
         if (!LauncherBackend.gameIsReady(this))
         {
-            switchTab(TAB_VER);
+            openPage(TAB_VER, "");
             promptImportGameMode(false);
             return;
         }
@@ -3133,7 +3152,123 @@ public final class LauncherActivity extends Activity
             guideOverlayRef.dismissAnimated(false);
             return;
         }
+        if (activeTab == TAB_MODS && !showModToolsDrawer &&
+            (pickedUpModNorm != null || activeSelectMode || inactiveSelectMode))
+        {
+            pickedUpModNorm = null;
+            pickedUpSlotHint = -1;
+            clearModBatchSelections();
+            refreshModWorkspaceInPlace();
+            return;
+        }
+        if (activeTab == TAB_FILES && "browse".equals(filesSubView) && fileMultiSelectMode)
+        {
+            exitFileMultiSelectState();
+            refreshFilesWorkspaceInPlace();
+            return;
+        }
+        if (activeTab != TAB_HOME)
+        {
+            Page previous;
+            while ((previous = history.back()) != null)
+            {
+                if (previous.dir != null && !previous.dir.isDirectory()) continue;
+                if (previous.sameLocation(currentPage()) && previous.detail == null) continue;
+                showPage(previous);
+                return;
+            }
+            if (activeTab == TAB_MODS && showModToolsDrawer)
+            {
+                showModToolsDrawer = false;
+                renderActiveTab();
+                return;
+            }
+            switchTab(TAB_HOME);
+            return;
+        }
         super.onBackPressed();
+    }
+
+    private Page currentPage()
+    {
+        String pane = "";
+        File directory = null;
+        if (activeTab == TAB_WORKSHOP) pane = compactWsPane;
+        else if (activeTab == TAB_MODS) pane = showModToolsDrawer ? "tools" : compactModsPane;
+        else if (activeTab == TAB_AI) pane = aiSubMode;
+        else if (activeTab == TAB_FILES)
+        {
+            pane = "browse".equals(filesSubView) ? compactFilesPane : filesSubView;
+            directory = currentBrowseDir;
+        }
+        Page page = new Page(activeTab, pane, directory);
+        if (activeTab == TAB_FILES)
+        {
+            page.filter = fileFilterQuery;
+            if ("browse".equals(pane) && fileListView != null)
+                page.position = fileListView.getFirstVisiblePosition();
+        }
+        if (contentScroll != null && contentScroll.getVisibility() == View.VISIBLE)
+            page.position = contentScroll.getScrollY();
+        return page;
+    }
+
+    private void openPage(int tab, String pane)
+    {
+        openPage(new Page(tab, pane, null), null);
+    }
+
+    private void openPage(Page next, String sourceDetail)
+    {
+        Page from = currentPage();
+        if (from.sameLocation(next)) return;
+        from.detail = sourceDetail;
+        if (activeTab != TAB_HOME) history.visit(from, next);
+        showPage(next);
+    }
+
+    private void showPage(Page page)
+    {
+        boolean sameTab = activeTab == page.tab;
+        if (page.tab == TAB_WORKSHOP) compactWsPane = page.pane;
+        else if (page.tab == TAB_MODS)
+        {
+            showModToolsDrawer = "tools".equals(page.pane);
+            if (!showModToolsDrawer) compactModsPane = page.pane;
+        }
+        else if (page.tab == TAB_AI) aiSubMode = page.pane;
+        else if (page.tab == TAB_FILES)
+        {
+            exitFileMultiSelectState();
+            filesSubView = "storage".equals(page.pane) ? "browse" : page.pane;
+            compactFilesPane = "storage".equals(page.pane) ? "storage" : "browse";
+            if (page.dir != null) currentBrowseDir = page.dir;
+            fileFilterQuery = page.filter;
+            showAllBrowseEntries = false;
+            restoreFilePosition = "browse".equals(page.pane) ? page.position : -1;
+            if (etFileFilter != null && !fileFilterQuery.equals(etFileFilter.getText().toString()))
+                etFileFilter.setText(fileFilterQuery);
+        }
+        if (!sameTab) displayTab(page.tab);
+        else if (page.tab == TAB_WORKSHOP) updateWorkshopTabInPlace();
+        else renderActiveTab();
+
+        if (contentScroll != null && contentScroll.getVisibility() == View.VISIBLE)
+        {
+            final ScrollView scroll = contentScroll;
+            scroll.post(() -> {
+                if (scroll == contentScroll && page.sameLocation(currentPage())) scroll.scrollTo(0, page.position);
+            });
+        }
+        if (page.detail != null && page.tab == TAB_MODS && modInspectCache != null)
+        {
+            for (LauncherBackend.ModInspectItem item : modInspectCache)
+                if (page.detail.equals(item.absPath) && new File(item.absPath).isDirectory())
+                {
+                    showModDetailDialog(item);
+                    break;
+                }
+        }
     }
 
     private void showInteractiveGuideDialog(int initialStep)
@@ -4033,7 +4168,6 @@ public final class LauncherActivity extends Activity
                 File watch = new File(LauncherBackend.extDir(this), "logs/watch.txt");
                 LauncherUi.showAppleScrollDialog(this, "启动耗时", watch.isFile() ?
                     LauncherBackend.readTailPreviewText(watch, 65536) : "暂无记录", "日志目录", () -> {
-                    switchTab(TAB_FILES);
                     jumpToFolderInBrowser(watch.getParentFile());
                 }, "关闭");
             });
@@ -6180,8 +6314,7 @@ public final class LauncherActivity extends Activity
                 @Override public void onClick(View v)
                 {
                     dlg.dismiss();
-                    filesSubView = "tex";
-                    switchTab(TAB_FILES);
+                    showFilesPane("tex");
                 }
             })));
         box.addView(cacheCard);
@@ -7102,8 +7235,7 @@ public final class LauncherActivity extends Activity
             {
                 @Override public void onClick(View v)
                 {
-                    showModToolsDrawer = false;
-                    renderActiveTab();
+                    openPage(TAB_MODS, compactModsPane);
                 }
             }));
             topStrip.addView(scrollWrap(actBtns));
@@ -7198,8 +7330,7 @@ public final class LauncherActivity extends Activity
                 @Override public void onClick(View v)
                 {
                     clearModBatchSelections();
-                    showModToolsDrawer = true;
-                    renderActiveTab();
+                    openPage(TAB_MODS, "tools");
                 }
             });
             TextView[] rowBtns = { bSort, bSnap, bSave, bTools };
@@ -7243,8 +7374,7 @@ public final class LauncherActivity extends Activity
                 @Override public void onClick(View v)
                 {
                     clearModBatchSelections();
-                    showModToolsDrawer = true;
-                    renderActiveTab();
+                    openPage(TAB_MODS, "tools");
                 }
             }));
             View wrappedActs = scrollWrap(actBtns);
@@ -7274,7 +7404,7 @@ public final class LauncherActivity extends Activity
             btnCompactModsActive.setClickable(true);
             btnCompactModsActive.setOnClickListener(new View.OnClickListener()
             {
-                @Override public void onClick(View v) { compactModsPane = "active"; refreshModWorkspaceInPlace(); }
+                @Override public void onClick(View v) { openPage(TAB_MODS, "active"); }
             });
             btnCompactModsInactive = LauncherUi.text(this, "未启用模组", 12.5f, pal.secondary, true);
             btnCompactModsInactive.setGravity(Gravity.CENTER);
@@ -7282,7 +7412,7 @@ public final class LauncherActivity extends Activity
             btnCompactModsInactive.setClickable(true);
             btnCompactModsInactive.setOnClickListener(new View.OnClickListener()
             {
-                @Override public void onClick(View v) { compactModsPane = "inactive"; refreshModWorkspaceInPlace(); }
+                @Override public void onClick(View v) { openPage(TAB_MODS, "inactive"); }
             });
             LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             p1.rightMargin = LauncherUi.dp(this, 8);
@@ -9027,7 +9157,7 @@ public final class LauncherActivity extends Activity
         pkTop.addView(LauncherUi.kicker(this, pal, "02 // PRECOMPILE & VERIFY"), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView verJumpPill = LauncherUi.goldTag(this, pal, (activeVer != null ? activeVer.name : shortVersion(stats.gameVersion)) + " ›");
         verJumpPill.setClickable(true);
-        verJumpPill.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { switchTab(TAB_VER); } });
+        verJumpPill.setOnClickListener(v -> openPage(TAB_VER, ""));
         LauncherUi.attachPressMotion(verJumpPill);
         pkTop.addView(verJumpPill);
         prepCard.addView(pkTop);
@@ -11353,7 +11483,7 @@ public final class LauncherActivity extends Activity
         });
         TextView wsGoModsBtn = LauncherUi.tintedButton(this, pal, phoneDev ? "去排序 ›" : "去启用排序 ›", new View.OnClickListener()
         {
-            @Override public void onClick(View v) { switchTab(TAB_MODS); }
+            @Override public void onClick(View v) { openPage(TAB_MODS, "active"); }
         });
         if (phoneDev)
         {
@@ -13714,9 +13844,8 @@ public final class LauncherActivity extends Activity
             {
                 @Override public void onSelect(String v)
                 {
-                    aiSubMode = v;
                     if ("editor".equals(v)) aiEditorDirty = true;
-                    renderActiveTab();
+                    openPage(TAB_AI, v);
                 }
             });
         swBar.addView(aiModeSeg);
@@ -14019,8 +14148,7 @@ public final class LauncherActivity extends Activity
                         aiEditorQuery = "";
                         aiEditorAiOnly = true;
                         aiEditorDirty = true;
-                        aiSubMode = "editor";
-                        renderActiveTab();
+                        openPage(TAB_AI, "editor");
                     }
                 });
                 btnEditMod.setTextSize(11.5f);
@@ -15237,7 +15365,7 @@ public final class LauncherActivity extends Activity
         aiAct.addView(LauncherUi.hGap(this, 6));
         aiAct.addView(LauncherUi.neutralButton(this, pal, "配置接口", new View.OnClickListener()
         {
-            @Override public void onClick(View v) { aiSubMode = "translate"; renderActiveTab(); }
+            @Override public void onClick(View v) { openPage(TAB_AI, "translate"); }
         }));
         aiCard.addView(cardHeader("02 // AI ROOT CAUSE", "AI 排错与解决建议", aiAct));
         aiCard.addView(LauncherUi.fullDivider(this, pal));
@@ -15270,7 +15398,7 @@ public final class LauncherActivity extends Activity
             bRow.addView(LauncherUi.hGap(this, 8));
             bRow.addView(LauncherUi.tintedButton(this, pal, "前往模组管理 ›", new View.OnClickListener()
             {
-                @Override public void onClick(View v) { activeFilterMode = "issues"; switchTab(TAB_MODS); }
+                @Override public void onClick(View v) { activeFilterMode = "issues"; openPage(TAB_MODS, "active"); }
             }));
             repPad.addView(bRow);
         }
@@ -15337,8 +15465,7 @@ public final class LauncherActivity extends Activity
         if (ep.isEmpty() || ky.isEmpty() || md.isEmpty())
         {
             toast("请先配置 AI 接口与密钥");
-            aiSubMode = "translate";
-            renderActiveTab();
+            openPage(TAB_AI, "translate");
             return;
         }
         final Context appCtx = getApplicationContext();
@@ -15491,7 +15618,7 @@ public final class LauncherActivity extends Activity
         String ky = sp.getString("ai_key", "").trim();
         if (ep.isEmpty() || ky.isEmpty() || md.isEmpty())
         {
-            switchTab(TAB_AI);
+            openPage(TAB_AI, "translate");
             toast("请先填写或智能识别 AI 接口与密钥");
             return;
         }
@@ -15641,7 +15768,7 @@ public final class LauncherActivity extends Activity
             btnCompactFilesBrowse.setClickable(true);
             btnCompactFilesBrowse.setOnClickListener(new View.OnClickListener()
             {
-                @Override public void onClick(View v) { compactFilesPane = "browse"; refreshFilesWorkspaceInPlace(); }
+                @Override public void onClick(View v) { showFilesPane("browse"); }
             });
             btnCompactFilesStorage = LauncherUi.text(this, "存储与目录", 12.5f, pal.secondary, true);
             btnCompactFilesStorage.setGravity(Gravity.CENTER);
@@ -15649,7 +15776,7 @@ public final class LauncherActivity extends Activity
             btnCompactFilesStorage.setClickable(true);
             btnCompactFilesStorage.setOnClickListener(new View.OnClickListener()
             {
-                @Override public void onClick(View v) { compactFilesPane = "storage"; refreshFilesWorkspaceInPlace(); }
+                @Override public void onClick(View v) { showFilesPane("storage"); }
             });
             LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             p1.rightMargin = LauncherUi.dp(this, 8);
@@ -15687,12 +15814,7 @@ public final class LauncherActivity extends Activity
             {
                 @Override public void onSelect(String v)
                 {
-                    filesSubView = v;
-                    if (!"browse".equals(v))
-                    {
-                        exitFileMultiSelectState();
-                    }
-                    renderActiveTab();
+                    showFilesPane(v);
                 }
             });
         modeBarWrap.addView(filesSeg);
@@ -16109,16 +16231,14 @@ public final class LauncherActivity extends Activity
     private void navigateFilesDir(File target)
     {
         if (target == null) return;
-        boolean wasBrowse = "browse".equals(filesSubView);
-        currentBrowseDir = target;
-        filesSubView = "browse";
-        compactFilesPane = "browse";
-        fileFilterQuery = "";
-        showAllBrowseEntries = false;
-        exitFileMultiSelectState();
-        if (etFileFilter != null) etFileFilter.setText("");
-        if (activeTab == TAB_FILES && wasBrowse && filesWorkspaceBuilt) refreshFilesWorkspaceInPlace();
-        else renderActiveTab();
+        openPage(new Page(TAB_FILES, "browse", target), null);
+    }
+
+    private void showFilesPane(String pane)
+    {
+        Page next = new Page(TAB_FILES, pane, currentBrowseDir);
+        next.filter = fileFilterQuery;
+        openPage(next, null);
     }
 
     private void rebuildFilesStorageCard()
@@ -16267,6 +16387,11 @@ public final class LauncherActivity extends Activity
                             {
                                 refreshFilesWorkspaceInPlace();
                             }
+                        }
+                        else if (activeTab == TAB_FILES && "browse".equals(filesSubView))
+                        {
+                            // Back may have changed the folder while the old scan was still running.
+                            ensureBrowseDirLoadedAsync();
                         }
                     }
                 });
@@ -16553,6 +16678,11 @@ public final class LauncherActivity extends Activity
         }
         updateFileBatchBannerUi();
         if (fileBrowserAdapter != null) fileBrowserAdapter.notifyDataSetChanged();
+        if (restoreFilePosition >= 0 && cachedBrowseEntries != null && fileListView != null)
+        {
+            fileListView.setSelection(Math.min(restoreFilePosition, Math.max(0, filteredFileEntries.size() - 1)));
+            restoreFilePosition = -1;
+        }
         updateFileEmptyStateUi();
     }
 
@@ -16863,13 +16993,7 @@ public final class LauncherActivity extends Activity
             {
                 @Override public void onSelect(String v)
                 {
-                    filesSubView = v;
-                    if (!"browse".equals(v))
-                    {
-                        fileMultiSelectMode = false;
-                        selectedFilePaths.clear();
-                    }
-                    renderActiveTab();
+                    showFilesPane(v);
                 }
             });
         modeBarWrap.addView(filesSeg);
@@ -16913,12 +17037,7 @@ public final class LauncherActivity extends Activity
                         File parent = currentBrowseDir.getParentFile();
                         if (parent != null)
                         {
-                            currentBrowseDir = parent;
-                            fileFilterQuery = "";
-                            showAllBrowseEntries = false;
-                            fileMultiSelectMode = false;
-                            selectedFilePaths.clear();
-                            renderActiveTab();
+                            navigateFilesDir(parent);
                         }
                     }
                 }));
@@ -19350,7 +19469,7 @@ public final class LauncherActivity extends Activity
                 : "暂未生成 AI 汉化文件（可在「AI 工具」一键生成）",
             LauncherUi.tintedButton(this, pal, "前往模组管理", new View.OnClickListener()
             {
-                @Override public void onClick(View v) { switchTab(TAB_MODS); }
+                @Override public void onClick(View v) { openPage(TAB_MODS, "active"); }
             })));
 
         // 6. ModsConfig Order Snapshots
@@ -19461,14 +19580,7 @@ public final class LauncherActivity extends Activity
     {
         if (dir == null) return;
         dir.mkdirs();
-        currentBrowseDir = dir;
-        filesSubView = "browse";
-        compactFilesPane = "browse";
-        fileFilterQuery = "";
-        showAllBrowseEntries = false;
-        exitFileMultiSelectState();
-        if (etFileFilter != null) etFileFilter.setText("");
-        renderActiveTab();
+        navigateFilesDir(dir);
     }
 
     private void applyModInspectCache(List<LauncherBackend.ModInspectItem> list)
