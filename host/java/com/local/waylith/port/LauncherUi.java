@@ -1298,7 +1298,7 @@ final class LauncherUi
 
         LinearLayout sheet = new LinearLayout(c);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(roundRect(c, p.card, p.dark ? p.separator : 0, 18f));
+        sheet.setBackground(roundRect(c, p.card | 0xff000000, p.dark ? p.separator : 0, 18f));
         int hPad = dp(c, screenWidthDp(c) < 460f ? 16 : 22);
         sheet.setPadding(hPad, dp(c, 18), hPad, dp(c, 16));
 
@@ -1410,7 +1410,7 @@ final class LauncherUi
 
         LinearLayout sheet = new LinearLayout(c);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(roundRect(c, p.card, p.dark ? p.separator : 0, 18f));
+        sheet.setBackground(roundRect(c, p.card | 0xff000000, p.dark ? p.separator : 0, 18f));
         sheet.setPadding(dp(c, 22), dp(c, 20), dp(c, 22), dp(c, 18));
 
         sheet.addView(text(c, title, 17f, p.label, true));
@@ -1499,7 +1499,7 @@ final class LauncherUi
 
             LinearLayout sheet = new LinearLayout(c);
             sheet.setOrientation(LinearLayout.VERTICAL);
-            sheet.setBackground(roundRect(c, p.card, p.dark ? p.separator : 0, 18f));
+            sheet.setBackground(roundRect(c, p.card | 0xff000000, p.dark ? p.separator : 0, 18f));
             sheet.setPadding(dp(c, 22), dp(c, 20), dp(c, 22), dp(c, 20));
 
             LinearLayout top = row(c);
@@ -1774,7 +1774,7 @@ final class LauncherUi
 
         LinearLayout sheet = new LinearLayout(c);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(roundRect(c, p.card, p.dark ? p.separator : 0, 20f));
+        sheet.setBackground(roundRect(c, p.card | 0xff000000, p.dark ? p.separator : 0, 20f));
         sheet.setPadding(dp(c, 22), dp(c, 20), dp(c, 22), dp(c, 18));
 
         sheet.addView(text(c, title, 17f, p.label, true));
@@ -1848,7 +1848,7 @@ final class LauncherUi
 
         LinearLayout sheet = new LinearLayout(c);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(roundRect(c, p.card, p.dark ? p.separator : 0, 20f));
+        sheet.setBackground(roundRect(c, p.card | 0xff000000, p.dark ? p.separator : 0, 20f));
         sheet.setPadding(dp(c, 20), dp(c, 18), dp(c, 20), dp(c, 16));
 
         sheet.addView(text(c, title, 17f, p.label, true));
