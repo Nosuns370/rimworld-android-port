@@ -256,7 +256,7 @@ public final class LauncherActivity extends Activity
             if (!isFinishing() && !isDestroyed() && activeAdapter != null) activeAdapter.notifyDataSetChanged();
         }
     };
-    private TextView tvModCountMeta, tvModDirtyTag, tvModDiagBadge;
+    private TextView tvModCountMeta, tvModDirtyTag, tvModDiagBadge, tvMissingDeps;
     private TextView tvInactiveHeaderTitle, tvInactiveEmpty, btnInactiveRefresh, btnInactiveClear, btnInactiveMulti;
     private LinearLayout inactiveBatchBanner, activeBatchBanner;
     private TextView tvInactiveBatchMeta, btnInactiveSelectAll, btnInactiveRange, btnInactiveBatchEnable, btnInactiveEnableAll;
@@ -545,12 +545,16 @@ public final class LauncherActivity extends Activity
     private Runnable activeAdvRebuild;
     private boolean wsPortraitToolsExpanded = true;
     private String compactModsPane = "active"; // "active" | "inactive"
-    private String compactWsPane = "queue";    // "queue" | "account"
+    private String compactWsPane = "discover";
+    private WorkshopBrowser wsBrowser;
+    private final WorkshopBrowser.Discovery wsDiscovery = new WorkshopBrowser.Discovery();
+    private static final String[] WS_PANES = {"discover","subscriptions","queue","updates","account"};
+    private final TextView[] wsTabs = new TextView[WS_PANES.length];
     private LinearLayout modsLeftPaneRef, modsRightPaneRef, modsCompactSwitchRow;
     private TextView btnCompactModsActive, btnCompactModsInactive;
     private ScrollView wsLeftScrollRef;
     private LinearLayout wsQueueCardRef, wsCompactSwitchRow;
-    private TextView btnCompactWsQueue, btnCompactWsAccount;
+
 
     private TextView headerVersionPill;
     private TextView headerLaunchBtn;
@@ -670,6 +674,7 @@ public final class LauncherActivity extends Activity
         {
             int reqTab = getIntent().getIntExtra(EXTRA_OPEN_TAB, -1);
             if (reqTab >= 0 && reqTab <= TAB_FILES) activeTab = reqTab;
+            if (reqTab == TAB_WORKSHOP && launchIntent.getBooleanExtra("workshop_queue",false)) compactWsPane = "queue";
         }
 
         buildRootView();
@@ -707,7 +712,9 @@ public final class LauncherActivity extends Activity
         if (intent != null)
         {
             int reqTab = intent.getIntExtra(EXTRA_OPEN_TAB, -1);
+            if (reqTab == TAB_WORKSHOP && intent.getBooleanExtra("workshop_queue",false)) compactWsPane = "queue";
             if (reqTab >= 0 && reqTab <= TAB_FILES) switchTab(reqTab);
+            if (reqTab == TAB_WORKSHOP && wsWorkspaceBuilt) updateWorkshopTabInPlace();
             if (intent.getBooleanExtra(EXTRA_PROMPT_IMPORT_GAME, false)) promptImportGameMode(false);
         }
     }
@@ -815,6 +822,7 @@ public final class LauncherActivity extends Activity
         statsWorker.shutdownNow();
         aiEditorWorker.shutdownNow();
         thumbLoader.shutdownNow();
+        if (wsBrowser != null) wsBrowser.close();
         wsThumbLoader.shutdownNow();
         wsMetaLoader.shutdownNow();
         modThumbCache.evictAll();
@@ -1310,6 +1318,7 @@ public final class LauncherActivity extends Activity
     {
         if (idx == activeTab) return;
         history.pause(currentPage());
+        wsDiscovery.clearModSearch();
         displayTab(idx);
         history.resume(currentPage());
     }
@@ -1684,8 +1693,9 @@ public final class LauncherActivity extends Activity
         wsLeftScrollRef = null;
         wsQueueCardRef = null;
         wsCompactSwitchRow = null;
-        btnCompactWsQueue = null;
-        btnCompactWsAccount = null;
+        if (wsBrowser != null) wsBrowser.close();
+        wsBrowser = null;
+        java.util.Arrays.fill(wsTabs, null);
         wsQueueAdapter = null;
         wsQueueListView = null;
         wsLinksEdit = null;
@@ -3167,6 +3177,7 @@ public final class LauncherActivity extends Activity
             refreshFilesWorkspaceInPlace();
             return;
         }
+        if (activeTab == TAB_WORKSHOP && wsBrowser != null && wsBrowser.clearSelection(compactWsPane)) return;
         if (activeTab != TAB_HOME)
         {
             Page previous;
@@ -3230,6 +3241,7 @@ public final class LauncherActivity extends Activity
     private void showPage(Page page)
     {
         boolean sameTab = activeTab == page.tab;
+        if (page.tab != TAB_WORKSHOP && !history.containsTab(TAB_WORKSHOP)) wsDiscovery.clearModSearch();
         if (page.tab == TAB_WORKSHOP) compactWsPane = page.pane;
         else if (page.tab == TAB_MODS)
         {
@@ -3269,6 +3281,8 @@ public final class LauncherActivity extends Activity
                     break;
                 }
         }
+        if (page.detail != null && page.tab == TAB_WORKSHOP && wsBrowser != null)
+            wsBrowser.restoreDetail(page.detail);
     }
 
     private void showInteractiveGuideDialog(int initialStep)
@@ -3391,7 +3405,7 @@ public final class LauncherActivity extends Activity
             showModToolsDrawer = false;
             switched = true;
         }
-        if (targetTab == TAB_WORKSHOP && (isCompactWidth() || isPhoneLandscape()) && !"account".equals(compactWsPane))
+        if (targetTab == TAB_WORKSHOP && !"account".equals(compactWsPane))
         {
             compactWsPane = "account";
             switched = true;
@@ -3482,7 +3496,7 @@ public final class LauncherActivity extends Activity
         }
         catch (Throwable ignored)
         {
-            return "1.0.1";
+            return "未知";
         }
     }
 
@@ -4293,7 +4307,7 @@ public final class LauncherActivity extends Activity
             outdatedWsCount > 0
                 ? LauncherUi.goldButton(this, pal, wsBtnText, new View.OnClickListener()
                 {
-                    @Override public void onClick(View v) { wsFilterMode = "updatable"; switchTab(TAB_WORKSHOP); }
+                    @Override public void onClick(View v) { compactWsPane = "updates"; switchTab(TAB_WORKSHOP); }
                 })
                 : LauncherUi.tintedButton(this, pal, wsBtnText, new View.OnClickListener()
                 {
@@ -7297,6 +7311,13 @@ public final class LauncherActivity extends Activity
         });
         LauncherUi.attachPressMotion(tvModDiagBadge);
         leftMeta.addView(tvModDiagBadge);
+        tvMissingDeps = LauncherUi.tag(this, "", pal.accentTint, pal.accent);
+        tvMissingDeps.setSingleLine(true);
+        LauncherUi.attachPressMotion(tvMissingDeps);
+        LinearLayout.LayoutParams missingLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        missingLp.leftMargin = LauncherUi.dp(this, 6);
+        leftMeta.addView(tvMissingDeps, missingLp);
         if (phonePort)
         {
             topStrip.addView(leftMeta, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -7307,7 +7328,7 @@ public final class LauncherActivity extends Activity
         }
         else
         {
-            topStrip.addView(leftMeta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            topStrip.addView(scrollWrap(leftMeta), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
 
         LinearLayout actBtns = LauncherUi.row(this);
@@ -8100,6 +8121,10 @@ public final class LauncherActivity extends Activity
             ? ("已启用 " + draftActiveOrder.size() + (modInspectCache != null ? (" / " + modInspectCache.size()) : ""))
             : ("已启用 " + draftActiveOrder.size() + " 个" + (modInspectCache != null ? (" · 本地总计 " + modInspectCache.size()) : ""));
         tvModCountMeta.setText(countTxt);
+        List<ModWorkshop.Target> missing = ModWorkshop.missingForOrder(draftActiveOrder, currentModLookupMap);
+        tvMissingDeps.setVisibility(missing.isEmpty() ? View.GONE : View.VISIBLE);
+        tvMissingDeps.setText("搜缺失前置 " + missing.size() + " ›");
+        tvMissingDeps.setOnClickListener(v -> searchFromMods(missing, true));
 
         if (lastModDiag != null)
         {
@@ -9215,7 +9240,7 @@ public final class LauncherActivity extends Activity
         pRow2.addView(LauncherUi.hGap(this, 8));
         pRow2.addView(LauncherUi.neutralButton(this, pal, "工坊下载 ›", new View.OnClickListener()
         {
-            @Override public void onClick(View v) { switchTab(TAB_WORKSHOP); }
+            @Override public void onClick(View v) { openPage(TAB_WORKSHOP, "discover"); }
         }));
         pRow2.addView(LauncherUi.hGap(this, 8));
         pRow2.addView(LauncherUi.neutralButton(this, pal, "重建已启用", new View.OnClickListener()
@@ -9908,7 +9933,9 @@ public final class LauncherActivity extends Activity
                             return;
                         }
                         if (vh.boundItem != null) showModDetailDialog(vh.boundItem);
-                        else toast("本地缺失此模组：" + vh.boundRawId);
+                        else if (ModWorkshop.official(vh.boundNorm)) toast("请先导入游戏本体或对应的官方 DLC");
+                        else searchFromMods(java.util.Collections.singletonList(
+                            new ModWorkshop.Target(vh.boundRawId, "", "")), false);
                     }
                 });
                 row.setOnLongClickListener(new View.OnLongClickListener()
@@ -10941,7 +10968,7 @@ public final class LauncherActivity extends Activity
         toast("正在后台预检模组，进度见右上角");
     }
 
-    private boolean isProcessRunning(String suffix)
+    boolean isProcessRunning(String suffix)
     {
         return isProcessRunningInApp(this, suffix);
     }
@@ -11000,7 +11027,7 @@ public final class LauncherActivity extends Activity
         return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("ws_accel", false);
     }
 
-    private String getEffectiveWorkshopProxy()
+    String getEffectiveWorkshopProxy()
     {
         if (!getWsAccelPref()) return "";
         return LauncherBackend.resolveEffectiveWorkshopProxy(this, getWsProxyModePref(), getWsManualProxyPref());
@@ -11062,6 +11089,7 @@ public final class LauncherActivity extends Activity
                             if (!isFinishing() && !isDestroyed() && activeTab == TAB_WORKSHOP && wsQueueAdapter != null)
                             {
                                 wsQueueAdapter.notifyDataSetChanged();
+                                if (wsBrowser != null) wsBrowser.installedChanged();
                             }
                         }
                     });
@@ -11211,6 +11239,18 @@ public final class LauncherActivity extends Activity
         return hasVer ? "old" : "";
     }
 
+    boolean wsInstalled(String id) { return localModDirBySteamId.containsKey(id); }
+
+    void showWsPane(String pane)
+    {
+        openPage(TAB_WORKSHOP, pane);
+    }
+
+    void loginFromDetail(String id)
+    {
+        openPage(new Page(TAB_WORKSHOP, "account", null), id);
+    }
+
     private void renderWorkshopTab()
     {
         if (workshopViewportContainer == null) return;
@@ -11224,42 +11264,26 @@ public final class LauncherActivity extends Activity
     private void buildWorkshopWorkspaceOnce()
     {
         workshopViewportContainer.removeAllViews();
-        final boolean compactW = isCompactWidth();
         final boolean phoneDev = isPhoneDevice();
         final boolean phonePort = isPhonePortrait();
-        final boolean phoneLand = isPhoneLandscape();
-        final boolean singlePaneWs = compactW || phoneLand;
-
-        if (singlePaneWs)
+        wsCompactSwitchRow = LauncherUi.row(this);
+        String[] names = {"发现", "订阅", "下载", "更新", "账号"};
+        for (int i = 0; i < names.length; ++i)
         {
-            wsCompactSwitchRow = LauncherUi.row(this);
-            int swPadV = LauncherUi.dp(this, phoneLand ? 6 : 8);
-            btnCompactWsQueue = LauncherUi.text(this, "工坊队列 (0)", 12.5f, pal.primaryInk, true);
-            btnCompactWsQueue.setGravity(Gravity.CENTER);
-            btnCompactWsQueue.setPadding(LauncherUi.dp(this, 10), swPadV, LauncherUi.dp(this, 10), swPadV);
-            btnCompactWsQueue.setClickable(true);
-            btnCompactWsQueue.setOnClickListener(new View.OnClickListener()
-            {
-                @Override public void onClick(View v) { compactWsPane = "queue"; updateWorkshopTabInPlace(); }
-            });
-            btnCompactWsAccount = LauncherUi.text(this, "账号与连接", 12.5f, pal.secondary, true);
-            btnCompactWsAccount.setGravity(Gravity.CENTER);
-            btnCompactWsAccount.setPadding(LauncherUi.dp(this, 10), swPadV, LauncherUi.dp(this, 10), swPadV);
-            btnCompactWsAccount.setClickable(true);
-            btnCompactWsAccount.setOnClickListener(new View.OnClickListener()
-            {
-                @Override public void onClick(View v) { compactWsPane = "account"; updateWorkshopTabInPlace(); }
-            });
-            LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            p1.rightMargin = LauncherUi.dp(this, 8);
-            wsCompactSwitchRow.addView(btnCompactWsQueue, p1);
-            wsCompactSwitchRow.addView(btnCompactWsAccount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            swLp.bottomMargin = LauncherUi.dp(this, phoneLand ? 5 : 8);
-            workshopViewportContainer.addView(wsCompactSwitchRow, swLp);
+            final String key = WS_PANES[i];
+            TextView tab = wsTabs[i] = LauncherUi.text(this, names[i], 12.5f, pal.secondary, true);
+            tab.setGravity(Gravity.CENTER);
+            tab.setSingleLine(true);
+            tab.setOnClickListener(v -> showWsPane(key));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,LauncherUi.dp(this, isShortHeight() ? 32 : 39),1f);
+            if (i > 0) lp.leftMargin = LauncherUi.dp(this,4);
+            wsCompactSwitchRow.addView(tab,lp);
         }
+        workshopViewportContainer.addView(wsCompactSwitchRow);
+        workshopViewportContainer.addView(LauncherUi.vGap(this,isShortHeight() ? 4 : 8));
+        wsBrowser = new WorkshopBrowser(this,pal,isShortHeight(),wsDiscovery);
 
-        // ---- LEFT COLUMN (Scrollable): Auth Service + Connection Optimization ----
+        // Account and network settings are scrollable independently of the queue.
         ScrollView leftScroll = new ScrollView(this);
         wsLeftScrollRef = leftScroll;
         leftScroll.setVerticalScrollBarEnabled(false);
@@ -11292,7 +11316,7 @@ public final class LauncherActivity extends Activity
 
         leftScroll.addView(leftCol, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // ---- RIGHT COLUMN (Viewport-locked): Queue Toolbar + Search + Chips + Recycler ListView ----
+        // The download pane retains local filtering and the original install actions.
         final boolean shortH = isShortHeight();
         LinearLayout queueCard = LauncherUi.groupCard(this, pal);
         wsQueueCardRef = queueCard;
@@ -11381,7 +11405,7 @@ public final class LauncherActivity extends Activity
                 String curSt = (isProcessRunning(":workshop") && wsSnapshot != null && wsSnapshot.valid) ? wsSnapshot.sessionState : "";
                 if (!"Online".equals(curSt))
                 {
-                    toast("请先在左侧启动服务并登录 Steam");
+                    toast("请先在「账号」启动服务并登录 Steam");
                     return;
                 }
                 try
@@ -11389,7 +11413,7 @@ public final class LauncherActivity extends Activity
                     org.json.JSONObject o = new org.json.JSONObject();
                     o.put("cmd", "add_links");
                     o.put("text", txt);
-                    LauncherBackend.sendWorkshopCommand(LauncherActivity.this, o);
+                    if (!LauncherBackend.sendWorkshopCommand(LauncherActivity.this, o)) { toast("提交失败，请重试"); return; }
                     wsDraftLinks = "";
                     if (wsLinksEdit != null) wsLinksEdit.setText("");
                 }
@@ -11505,6 +11529,19 @@ public final class LauncherActivity extends Activity
         qToolRow.addView(wsClearIdleBtn);
         qToolRow.addView(LauncherUi.hGap(this, 6));
         qToolRow.addView(wsGoModsBtn);
+        qToolRow.addView(LauncherUi.hGap(this,6));
+        qToolRow.addView(LauncherUi.neutralButton(this,pal,"清理续传缓存",v ->
+            LauncherUi.showAppleDialog(this,"清理当前账号的续传缓存？",
+                "中断的 Steam 分块下载可在重试时复用已校验的文件块。清理后要重新下载，不影响已安装的模组。",
+                null,"清理",true,()->sendWsSimpleCmd("clear_resume"),"取消",null)));
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            qToolRow.addView(LauncherUi.hGap(this,6));
+            qToolRow.addView(LauncherUi.neutralButton(this,pal,"开启下载通知",v -> {
+                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED)
+                    toast("已开启下载通知");
+                else requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 773);
+            }));
+        }
         wsToolsGroup.addView(scrollWrap(qToolRow));
         wsToolsGroup.addView(LauncherUi.vGap(this, (shortH || phonePort) ? 6 : 8));
         wsToolsGroup.setVisibility(toolsShown ? View.VISIBLE : View.GONE);
@@ -11589,20 +11626,11 @@ public final class LauncherActivity extends Activity
 
         queueCard.addView(listHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        if (singlePaneWs)
-        {
-            FrameLayout compactHost = new FrameLayout(this);
-            compactHost.addView(leftScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            compactHost.addView(queueCard, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            workshopViewportContainer.addView(compactHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        }
-        else
-        {
-            workshopViewportContainer.addView(
-                twoColEqualRow(leftScroll, 0.86f, queueCard, 1.14f, 14f),
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            );
-        }
+        FrameLayout host = new FrameLayout(this);
+        host.addView(wsBrowser.root, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        host.addView(leftScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        host.addView(queueCard, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        workshopViewportContainer.addView(host, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         wsWorkspaceBuilt = true;
         lastWsAuthFingerprint = "";
         lastWsAuthState = "";
@@ -11689,7 +11717,7 @@ public final class LauncherActivity extends Activity
         LauncherBackend.WorkshopStateSnapshot snap = wsSnapshot != null ? wsSnapshot : LauncherBackend.readWorkshopState(this);
         String st = (svcRunning && snap.valid) ? snap.sessionState : (svcRunning ? "Connecting" : "Off");
 
-        // 1. Auth Badge & Card Body (always rebuild on state transitions; only skip while editing within same state)
+        // The account form must not be rebuilt during a download progress tick.
         String badgeTxt;
         int badgeBg, badgeFg;
         if (!svcRunning) { badgeTxt = "未启动"; badgeBg = pal.inputBg; badgeFg = pal.secondary; }
@@ -11711,7 +11739,7 @@ public final class LauncherActivity extends Activity
             + snap.codePrompt + "|" + snap.connectPhase + "|" + snap.message;
         boolean editingAuth = (getCurrentFocus() instanceof EditText) && isViewDescendantOf(getCurrentFocus(), wsAuthBodySlot);
         boolean stateChanged = !st.equals(lastWsAuthState);
-        if (wsAuthBodySlot != null && !authFp.equals(lastWsAuthFingerprint) && (stateChanged || !editingAuth))
+        if ("account".equals(compactWsPane) && wsAuthBodySlot != null && !authFp.equals(lastWsAuthFingerprint) && (stateChanged || !editingAuth))
         {
             lastWsAuthFingerprint = authFp;
             lastWsAuthState = st;
@@ -11719,26 +11747,21 @@ public final class LauncherActivity extends Activity
         }
 
         // 2. Connection Card & Telemetry
-        populateWorkshopNetBody(svcRunning, snap, st);
+        if ("account".equals(compactWsPane)) populateWorkshopNetBody(svcRunning, snap, st);
 
-        // 3. Compact Switcher (Phones / Narrow Foldables, including Phone Landscape)
-        if ((isCompactWidth() || isPhoneLandscape()) && wsLeftScrollRef != null && wsQueueCardRef != null)
-        {
-            boolean showQueue = !"account".equals(compactWsPane);
-            wsQueueCardRef.setVisibility(showQueue ? View.VISIBLE : View.GONE);
-            wsLeftScrollRef.setVisibility(showQueue ? View.GONE : View.VISIBLE);
-            if (btnCompactWsQueue != null)
-            {
-                btnCompactWsQueue.setText("工坊队列 (" + snap.items.size() + ")");
-                styleCompactSwitchPill(btnCompactWsQueue, showQueue);
-            }
-            if (btnCompactWsAccount != null)
-            {
-                String acctState = !svcRunning ? "未启动" : ("Online".equals(st) ? "已登录" : badgeTxt);
-                btnCompactWsAccount.setText("账号与连接 · " + acctState);
-                styleCompactSwitchPill(btnCompactWsAccount, !showQueue);
-            }
-        }
+        boolean showQueue = "queue".equals(compactWsPane);
+        wsLeftScrollRef.setVisibility("account".equals(compactWsPane) ? View.VISIBLE : View.GONE);
+        wsQueueCardRef.setVisibility(showQueue ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < WS_PANES.length; i++) styleCompactSwitchPill(wsTabs[i], WS_PANES[i].equals(compactWsPane));
+        int pending = 0;
+        for (LauncherBackend.WorkshopItemInfo it : snap.items)
+            if ("Queued".equals(it.state) || "Downloading".equals(it.state) || "Installing".equals(it.state)) pending++;
+        wsTabs[2].setText(pending > 0 && svcRunning ? "下载 " + Math.min(pending,99) : "下载");
+        int updates = LauncherBackend.countWorkshopOutdated(snap);
+        wsTabs[3].setText(updates > 0 && svcRunning ? "更新 " + Math.min(updates,99) : "更新");
+        wsTabs[4].setText("Online".equals(st) ? "账号 ●" : "NeedCode".equals(st) ? "验证" : "账号");
+        wsBrowser.show(compactWsPane, snap, "Online".equals(st));
+        if (!showQueue) return;
 
         // 4. Queue Header / Toolbar / Filter Chips / Status / ListView
         updateWorkshopQueueHeaderAndToolbar(snap, svcRunning, st);
@@ -11777,12 +11800,12 @@ public final class LauncherActivity extends Activity
             LinearLayout r1 = LauncherUi.row(this);
             r1.addView(LauncherUi.tintedButton(this, pal, "读取我的订阅", new View.OnClickListener()
             {
-                @Override public void onClick(View v) { sendWsSimpleCmd("load_subscriptions"); toast("正在向 Steam 请求订阅列表…"); }
+                @Override public void onClick(View v) { showWsPane("subscriptions"); }
             }));
             r1.addView(LauncherUi.hGap(this, 6));
             r1.addView(LauncherUi.primaryButton(this, pal, "检查已装更新", new View.OnClickListener()
             {
-                @Override public void onClick(View v) { sendWsSimpleCmd("check_updates"); toast("正在比对已安装工坊模组…"); }
+                @Override public void onClick(View v) { showWsPane("updates"); }
             }));
             authBody.addView(scrollWrap(r1));
             authBody.addView(LauncherUi.vGap(this, 8));
@@ -12567,7 +12590,18 @@ public final class LauncherActivity extends Activity
             h.stateTag.setTextColor(sFg);
             h.stateTag.setBackground(LauncherUi.roundRect(LauncherActivity.this, sBg, 0, 99f));
 
-            if (svcOnline && !daemonBusy && !isBusyItem)
+            if (svcOnline && isBusyItem && !"Installing".equals(it.state))
+            {
+                h.quickBtn.setVisibility(View.VISIBLE);
+                h.quickBtn.setText("取消");
+                h.quickBtn.setOnClickListener(v -> {
+                    try {
+                        LauncherBackend.sendWorkshopCommand(LauncherActivity.this,
+                            new org.json.JSONObject().put("cmd","cancel_one").put("id",it.id));
+                    } catch (org.json.JSONException ignored) {}
+                });
+            }
+            else if (svcOnline && !isBusyItem)
             {
                 h.quickBtn.setVisibility(View.VISIBLE);
                 h.quickBtn.setText("Failed".equals(it.state) ? "重试" : ("Outdated".equals(it.state) ? "更新" : "下载"));
@@ -12601,7 +12635,7 @@ public final class LauncherActivity extends Activity
         }
     }
 
-    private void bindWorkshopThumbnail(final ImageView iv, final TextView fallbackTv, final LauncherBackend.WorkshopItemInfo item, final boolean large)
+    void bindWorkshopThumbnail(final ImageView iv, final TextView fallbackTv, final LauncherBackend.WorkshopItemInfo item, final boolean large)
     {
         if (item == null || item.id == null || item.id.isEmpty()) return;
         final String previewUrl = mergedWsPreviewUrl(item);
@@ -12631,8 +12665,8 @@ public final class LauncherActivity extends Activity
 
         final Context appCtx = getApplicationContext();
         final String proxyUrl = getEffectiveWorkshopProxy();
-        final int targetW = large ? 560 : 220;
-        final int targetH = large ? 320 : 126;
+        final int targetW = large ? 880 : 420;
+        final int targetH = large ? 540 : 256;
 
         wsThumbLoader.execute(new Runnable()
         {
@@ -12830,9 +12864,8 @@ public final class LauncherActivity extends Activity
         LinearLayout footer = LauncherUi.row(this);
         footer.setPadding(LauncherUi.dp(this, 14), LauncherUi.dp(this, 10), LauncherUi.dp(this, 14), LauncherUi.dp(this, 10));
         final boolean svcOnline = isProcessRunning(":workshop") && wsSnapshot != null && wsSnapshot.valid && "Online".equals(wsSnapshot.sessionState);
-        final boolean daemonBusy = wsSnapshot != null && wsSnapshot.busy;
         final boolean isBusyItem = "Downloading".equals(item.state) || "Installing".equals(item.state) || "Queued".equals(item.state);
-        if (svcOnline && !daemonBusy && !isBusyItem)
+        if (svcOnline && !isBusyItem)
         {
             footer.addView(LauncherUi.goldButton(this, pal, "Failed".equals(item.state) ? "重试下载" : "立即下载", new View.OnClickListener()
             {
@@ -13186,7 +13219,7 @@ public final class LauncherActivity extends Activity
         if ("Untracked".equals(it.state)) return "未知版";
         if ("Queued".equals(it.state)) return "排队中";
         if ("Downloading".equals(it.state)) return Math.round(it.progress * 100f) + "%";
-        if ("Installing".equals(it.state)) return "预编译装";
+        if ("Installing".equals(it.state)) return "安装中";
         if ("Done".equals(it.state)) return "已装好";
         if ("Failed".equals(it.state)) return "失败";
         return it.state;
@@ -18909,25 +18942,43 @@ public final class LauncherActivity extends Activity
         });
     }
 
+    private void searchFromMods(List<ModWorkshop.Target> targets, boolean dependencies)
+    {
+        searchFromMods(targets, dependencies, null);
+    }
+
+    void searchFromMods(List<ModWorkshop.Target> targets, boolean dependencies, String detail)
+    {
+        if (targets.isEmpty() || targets.get(0).query().isEmpty()) { toast("没有可搜索的模组信息"); return; }
+        wsDiscovery.beginModSearch(targets, dependencies);
+        openPage(new Page(TAB_WORKSHOP, "discover", null), detail);
+    }
+
+    void returnFromModSearch()
+    {
+        Page previous = history.back();
+        while (previous != null && previous.tab == TAB_WORKSHOP) previous = history.back();
+        if (previous != null && previous.tab == TAB_MODS)
+        {
+            previous.detail = null;
+            showPage(previous);
+        }
+        else switchTab(TAB_MODS);
+        wsDiscovery.clearModSearch();
+    }
+
     private void showModDetailDialog(final LauncherBackend.ModInspectItem m)
     {
         final File modDir = new File(m.absPath);
-        final LauncherBackend.ModDetailInfo detail = LauncherBackend.readModDetail(modDir);
+        final java.util.Map<String, LauncherBackend.ModInspectItem> local = LauncherBackend.buildModLookupMap(modInspectCache);
+        final LauncherBackend.ModDetailInfo detail = LauncherBackend.readModDetail(m, local, draftActiveOrder);
+        final ModWorkshop.Target localTarget = ModWorkshop.mod(m);
+        final ModWorkshop.Target target = localTarget;
+        final List<ModWorkshop.Target> missing = ModWorkshop.missingForMod(m, local);
         LauncherUi.showModInspectorSheet(this, m, detail,
-            new Runnable()
-            {
-                @Override public void run()
-                {
-                    currentBrowseDir = modDir;
-                    filesSubView = "browse";
-                    fileFilterQuery = "";
-                    showAllBrowseEntries = false;
-                    activeTab = TAB_FILES;
-                    updateDockSelection();
-                    if (backdrop != null) backdrop.transitionToTab(TAB_FILES);
-                    renderActiveTab();
-                }
-            },
+            target == null ? null : () -> searchFromMods(java.util.Collections.singletonList(target), false, m.absPath),
+            missing.size(), () -> searchFromMods(missing, true, m.absPath),
+            () -> openPage(new Page(TAB_FILES, "browse", modDir), m.absPath),
             new Runnable()
             {
                 @Override public void run()
@@ -18951,10 +19002,10 @@ public final class LauncherActivity extends Activity
                     toast("已复制：" + id);
                 }
             }, m.isOfficial || !LauncherBackend.modsDir(this).equals(modDir.getParentFile()) ? null :
-                ()->showModHistory(m,modDir));
+                inspector -> showModHistory(m,modDir,inspector));
     }
 
-    private void showModHistory(LauncherBackend.ModInspectItem m,File dir) {
+    private void showModHistory(LauncherBackend.ModInspectItem m,File dir,Dialog inspector) {
         statsWorker.execute(()->{
             try {
                 String historyContext=LaunchProfile.historyContext(this);
@@ -18964,7 +19015,7 @@ public final class LauncherActivity extends Activity
                 for(ModHistory.Item item:items) labels.add(date.format(new Date(item.date))+
                     (item.version.isEmpty()?"  ·  本地备份":"  ·  "+item.version));
                 uiHandler.post(()->{
-                    if(isFinishing() || isDestroyed() || !launcherResumed) return;
+                    if(isFinishing() || isDestroyed() || !launcherResumed || !inspector.isShowing()) return;
                     if(items.isEmpty()) { toast("暂无匹配的更新备份"); return; }
                     LauncherUi.showAppleChoiceListDialog(this,m.name+" · 历史版本","按本地备份时间排列",labels,-1,index->{
                         if(index<0 || index>=items.size()) return;
@@ -18979,6 +19030,7 @@ public final class LauncherActivity extends Activity
                                         LaunchProfile.rollback(this,dir,items.get(index),historyContext);
                                         uiHandler.post(()->{
                                             if(isDestroyed() || isFinishing()) return;
+                                            inspector.dismiss();
                                             invalidateAndRefreshModsAfterImport(false);
                                             toast("模组已恢复，原版本已备份");
                                         });
@@ -19776,7 +19828,7 @@ public final class LauncherActivity extends Activity
         return hsv;
     }
 
-    private void toast(String msg)
+    void toast(String msg)
     {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
     }

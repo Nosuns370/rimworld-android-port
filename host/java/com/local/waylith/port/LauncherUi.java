@@ -2043,10 +2043,13 @@ final class LauncherUi
         final Context c,
         final LauncherBackend.ModInspectItem mod,
         final LauncherBackend.ModDetailInfo detail,
+        final Runnable onWorkshop,
+        final int missingCount,
+        final Runnable onMissing,
         final Runnable onOpenDir,
         final Runnable onViewAbout,
         final Runnable onCopyId,
-        final Runnable onHistory)
+        final java.util.function.Consumer<Dialog> onHistory)
     {
         Palette p = currentPalette(c);
         final Dialog dlg = new Dialog(c);
@@ -2058,6 +2061,14 @@ final class LauncherUi
         sheet.setBackground(roundRect(c, p.card, p.cardBorder, 20f));
         int hPad = dp(c, screenWidthDp(c) < 460f ? 14 : 20);
         sheet.setPadding(hPad, dp(c, 16), hPad, dp(c, 14));
+
+        // Keep the search and footer actions visible even with a tall preview in landscape.
+        LinearLayout body = new LinearLayout(c);
+        body.setOrientation(LinearLayout.VERTICAL);
+        ScrollView bodyScroll = new ScrollView(c);
+        bodyScroll.addView(body);
+        sheet.addView(bodyScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         // 1. Optional Preview.png Header Banner (adaptive height across phone landscape & portrait)
         int screenH = c.getResources().getDisplayMetrics().heightPixels;
@@ -2090,7 +2101,7 @@ final class LauncherUi
                 bannerWrap.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bannerH));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bannerH);
                 blp.bottomMargin = dp(c, 12);
-                sheet.addView(bannerWrap, blp);
+                body.addView(bannerWrap, blp);
                 dlg.setOnDismissListener(new android.content.DialogInterface.OnDismissListener()
                 {
                     @Override public void onDismiss(android.content.DialogInterface d)
@@ -2102,7 +2113,7 @@ final class LauncherUi
         }
 
         // 2. Title & Semantic Badges
-        sheet.addView(text(c, mod.name, 18f, p.label, true));
+        body.addView(text(c, mod.name, 18f, p.label, true));
         HorizontalScrollView badgeScroll = new HorizontalScrollView(c);
         badgeScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout badges = row(c);
@@ -2140,20 +2151,7 @@ final class LauncherUi
             badges.addView(tag(c, "内置中文", p.greenTint, p.green));
         }
         badgeScroll.addView(badges);
-        sheet.addView(badgeScroll);
-
-        // 3. Structured Metadata & Dependencies Scroll Area
-        final int maxH = (int) (screenH * (screenHeightDp(c) < 480f ? 0.34f : 0.42f));
-        ScrollView sv = new ScrollView(c)
-        {
-            @Override protected void onMeasure(int wSpec, int hSpec)
-            {
-                super.onMeasure(wSpec, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST));
-            }
-        };
-        sv.setBackground(roundRect(c, p.dark ? 0xFF100F0D : 0xFFF3F0EA, p.separator, 12f));
-        sv.setPadding(dp(c, 14), dp(c, 12), dp(c, 14), dp(c, 12));
-
+        body.addView(badgeScroll);
         StringBuilder sb = new StringBuilder();
         sb.append("PackageId：").append(mod.packageId != null && !mod.packageId.isEmpty() ? mod.packageId : "未声明").append('\n');
         sb.append("目录名称：").append(mod.folderName).append('\n');
@@ -2165,7 +2163,7 @@ final class LauncherUi
         {
             if (!detail.dependencies.isEmpty())
             {
-                sb.append("\n\n【前置依赖 modDependencies】\n• ").append(TextUtils.join("\n• ", detail.dependencies));
+                sb.append("\n\n【前置依赖】\n• ").append(TextUtils.join("\n• ", detail.dependencies));
             }
             if (!detail.loadAfter.isEmpty())
             {
@@ -2187,17 +2185,32 @@ final class LauncherUi
 
         TextView metaTv = text(c, sb.toString(), 12.5f, p.secondary, false);
         metaTv.setLineSpacing(dp(c, 3.5f), 1f);
-        sv.addView(metaTv, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        sheet.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        metaTv.setBackground(roundRect(c, p.dark ? 0xFF100F0D : 0xFFF3F0EA, p.separator, 12f));
+        metaTv.setPadding(dp(c, 14), dp(c, 12), dp(c, 14), dp(c, 12));
+        body.addView(metaTv);
+        if (onWorkshop != null || missingCount > 0)
+        {
+            LinearLayout actions=row(c);
+            actions.setPadding(0,dp(c,9),0,0);
+            if (onWorkshop!=null) actions.addView(tintedButton(c,p,"工坊搜索",
+                v->{ dlg.dismiss(); onWorkshop.run(); }),new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
+            if (missingCount>0) {
+                if (onWorkshop!=null) actions.addView(hGap(c,6));
+                TextView search=primaryButton(c,p,"工坊搜前置 "+missingCount,
+                    v->{ dlg.dismiss(); onMissing.run(); });
+                search.setTextSize(13);
+                actions.addView(search,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1.3f));
+            }
+            sheet.addView(actions);
+        }
 
-        // 4. Footer Actions
         LinearLayout btns = row(c);
         btns.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.topMargin = dp(c, 14);
         if (onHistory != null)
         {
-            btns.addView(tintedButton(c,p,"历史版本",v->{dlg.dismiss(); onHistory.run();}));
+            btns.addView(tintedButton(c,p,"历史版本",v -> onHistory.accept(dlg)));
             btns.addView(hGap(c,8));
         }
         if (onCopyId != null)
@@ -2212,7 +2225,7 @@ final class LauncherUi
         {
             btns.addView(tintedButton(c, p, "About.xml", new View.OnClickListener()
             {
-                @Override public void onClick(View v) { dlg.dismiss(); onViewAbout.run(); }
+                @Override public void onClick(View v) { onViewAbout.run(); }
             }));
             btns.addView(hGap(c, 8));
         }
@@ -2228,6 +2241,21 @@ final class LauncherUi
         {
             @Override public void onClick(View v) { dlg.dismiss(); }
         }));
+        if (screenWidthDp(c) < 510f)
+        {
+            int space = dp(c, screenWidthDp(c) < 380f ? 5 : 8);
+            for (int i = 0; i < btns.getChildCount(); i++)
+            {
+                View child = btns.getChildAt(i);
+                if (child instanceof TextView)
+                {
+                    TextView button = (TextView) child;
+                    button.setTextSize(12f);
+                    button.setSingleLine(true);
+                    button.setPadding(space, dp(c, 9), space, dp(c, 9));
+                }
+            }
+        }
         sheet.addView(wrapDialogButtons(c, btns), blp);
 
         dlg.setContentView(sheet);
