@@ -965,6 +965,10 @@ public final class LauncherActivity extends Activity
         catch (Throwable ignored) {}
     }
 
+    private void showDisplayArea() {
+        startActivity(new Intent(this,GameAreaActivity.class));
+    }
+
     private void toggleAppearance(boolean dark)
     {
         ThemeMode.save(getSharedPreferences(PREFS, MODE_PRIVATE),pal.uiStyle,dark);
@@ -5271,6 +5275,9 @@ public final class LauncherActivity extends Activity
         // Card A: Display, FPS & Fullscreen
         box.addView(LauncherUi.groupLabel(this, pal, "画面、帧率与全面屏 (mobile.txt)"));
         LinearLayout dispCard = advSectionCard();
+        dispCard.addView(LauncherUi.settingRow(this,pal,"游戏显示区域",GameArea.read(this).summary(),
+            LauncherUi.tintedButton(this,pal,"调整四角",v->showDisplayArea())));
+        dispCard.addView(LauncherUi.insetDivider(this,pal));
 
         String rawFps = LauncherBackend.getKv(mob, "frameRate", "60");
         String curFps = ("30".equals(rawFps) || "60".equals(rawFps) || "90".equals(rawFps)

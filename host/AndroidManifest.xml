@@ -79,6 +79,12 @@
             </intent-filter>
         </activity>
         <activity
+            android:name="com.local.waylith.port.GameAreaActivity"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+            android:process=":launcher"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape" />
+        <activity
             android:name="com.local.waylith.port.MainActivity"
             android:label="RimWorld 定制版"
             android:exported="true"

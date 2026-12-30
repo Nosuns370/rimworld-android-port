@@ -31,6 +31,17 @@ public final class DisplayPreferencesTest {
         require(!ThemeMode.read(prefs));
         ThemeMode.select(prefs,"gemini");
         require(ThemeMode.read(prefs));
-        System.out.println("PASS independent style preferences and legacy migration");
+        require(GameArea.parse("broken").full());
+        require(GameArea.parse("-1,999").encode().equals("0,24"));
+        require(GameArea.inner(1600,8)==1472 && GameArea.inner(720,12)==634);
+        for(int i=0;i<=GameArea.MAX;i++) {
+            GameArea area=new GameArea(i,GameArea.MAX-i);
+            require(GameArea.parse(area.encode()).encode().equals(area.encode()));
+            for(int size:new int[]{320,720,1081,1440,2400}) {
+                int inner=GameArea.inner(size,i);
+                require(inner>0 && inner<=size && (size-inner)%2==0);
+            }
+        }
+        System.out.println("PASS independent style preferences, legacy migration and game window bounds");
     }
 }
