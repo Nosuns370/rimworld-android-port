@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The import of the player's game (the tester's APK) and the game itself keep their processes alive as foreground
          services (ImportService, GameService). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
